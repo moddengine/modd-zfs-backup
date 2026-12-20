@@ -218,6 +218,9 @@ Unix time in seconds divided by 256 and encoded as lowercase base36, giving a
 short, transcribable key that changes about every 4 minutes 16 seconds. A
 numeric suffix prevents collisions if more than one snapshot is needed in the
 same interval. Older decimal snapshot names remain valid replication bases.
+Snapshot discovery matches the complete backup name, so jobs such as `web`
+and `web-db` can share a source. If a numeric suffix could also be another
+job's timestamp, the tool checks the creation time and skips ambiguous names.
 
 Incremental transfers use `zfs send -I`, so snapshots created between
 application snapshots, such as Sanoid's time-based snapshots, are also
@@ -232,11 +235,18 @@ snapshot, the next run can restart the incremental transfer from the last common
 named by the resume token. The pending backup snapshot must still exist, and
 the base snapshot must have matching GUIDs and the backup's hold on both sides.
 
-Before aborting the saved receive, the tool checks which destination snapshots
-it would roll back. It only discards unheld snapshots that it can match to the
-source and send again. A newer bookmark or an unmatched snapshot, including an
-already received intermediate that has since expired on the source, stops
-automatic recovery. Inspect those entries before considering a manual rollback.
+For a live token, the target must be part of the pending incremental stream.
+Before aborting the saved receive, the tool temporarily holds the source copies
+of the snapshots it needs to resend and checks their GUIDs. It rechecks the
+destination, removes matching unheld snapshots individually and uses plain
+`zfs rollback`. A newer bookmark or an unmatched snapshot, including an already
+received intermediate that has since expired on the source, stops recovery.
+Avoid changing the destination while a backup is running.
+
+Temporary holds use a unique `mzb-recovery-` tag. The tool verifies the restored
+GUIDs before releasing the holds on success. It also attempts to release them
+on failure or cancellation. If the source is unreachable during cleanup, check
+the logs and inspect the remaining holds before releasing them manually.
 
 Logs go to stderr in a journald-friendly format. `--healthcheck-url` enables
 `/start`, success, and `/fail` lifecycle pings; success and failure pings include

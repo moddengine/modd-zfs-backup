@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.7] - 2026-12-21
+
+### Fixed
+
+- Recursive recovery now holds source snapshots through the retry and checks
+  their GUIDs on the destination before releasing the temporary holds.
+- Recovery removes individually verified snapshots and uses plain rollback
+  so a newly created snapshot or bookmark can block the rollback safely.
+- Recursive recovery leaves live receives outside the pending incremental
+  stream untouched, including intermediates excluded by `--skip-intermediate`.
+- Snapshot discovery and cleanup distinguish overlapping backup names such
+  as `web` and `web-db`.
+
 ## [1.4.6] - 2026-12-21
 
 ### Fixed
@@ -185,7 +198,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added Nix development tooling and GitHub Actions builds for static Linux
   amd64 and arm64 binaries.
 
-[Unreleased]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.6...HEAD
+[Unreleased]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.7...HEAD
+[1.4.7]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.6...v1.4.7
 [1.4.6]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.5...v1.4.6
 [1.4.5]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.4...v1.4.5
 [1.4.4]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.3...v1.4.4

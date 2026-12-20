@@ -327,6 +327,7 @@ func TestRestartRecursiveReceive(t *testing.T) {
 		{"changed-token", false}, {"ssh-failure", false}, {"wrong-dataset", false},
 		{"no-base", false}, {"no-new-target", false}, {"abort-failed", false},
 		{"bookmark", false}, {"wrong-guid", false}, {"wrong-backup", false}, {"skip-intermediate", false},
+		{"manual-after-target", false}, {"pruned-before-hold", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := cfg
@@ -338,12 +339,22 @@ func TestRestartRecursiveReceive(t *testing.T) {
 			}
 			source, dest := runner(cfg.Source.Dataset, srcList), runner(cfg.Dest, dstList)
 			source.output[srcList+cfg.Source.Dataset] += "tank/data/child@mzb-test-new 5 0\n"
+			const heldGUIDs = "get -H -p -o name,value guid tank/data/child@between tank/data/child@mzb-test-new tank/data@mzb-test-new"
+			source.output[heldGUIDs] = "tank/data/child@between 3\ntank/data/child@mzb-test-new 5\ntank/data@mzb-test-new 4\n"
+			dest.output["get -H -p -o value guid backup/data/child@between"] = "3"
+			dest.output["get -H -p -o value guid backup/data@mzb-test-new"] = "4"
 			dest.output[token] = "backup/data/child token\n"
 			sendErr := &commandError{Program: "ssh", ExitCode: 255, Stderr: expired, Err: errors.New("exit status 255")}
 			source.errors["send -nP -t token"] = sendErr
 			common := &base
 			snaps := []snapshot{base, target}
 			switch tc.name {
+			case "manual-after-target":
+				delete(source.errors, "send -nP -t token")
+				source.output["send -nP -t token"] = "toname = tank/data/child@manual\n"
+				source.output[srcList+cfg.Source.Dataset] += "tank/data/child@manual 6 0\n"
+			case "pruned-before-hold":
+				source.errors[heldGUIDs] = errors.New("snapshot has disappeared")
 			case "live-child":
 				delete(source.errors, "send -nP -t token")
 				source.output["send -nP -t token"] = "toname = tank/data/child@mzb-test-new\nsize = 10\n"
@@ -376,7 +387,9 @@ func TestRestartRecursiveReceive(t *testing.T) {
 			case "abort-failed":
 				dest.errors["receive -A backup/data/child"] = errors.New("abort failed")
 			}
-			got, total, mode, err := prepareResume(context.Background(), source, dest, cfg, snaps, common, resume, logger{io.Discard})
+			var protection recoveryHolds
+			defer protection.release()
+			got, total, mode, err := prepareResume(context.Background(), source, dest, cfg, snaps, common, resume, &protection, logger{io.Discard})
 			if tc.wantRetry {
 				if err != nil || mode != modeRetry || got == nil || got.GUID != target.GUID || total != 0 {
 					t.Fatalf("target=%v mode=%s total=%d err=%v", got, mode, total, err)
@@ -395,7 +408,7 @@ func TestRestartRecursiveReceive(t *testing.T) {
 				want = append(want, "receive -A backup/data/child")
 			}
 			if tc.wantRetry {
-				want = append(want, "rollback -r backup/data/child@mzb-test-old", "rollback -r backup/data@mzb-test-old")
+				want = append(want, "destroy backup/data/child@between", "rollback backup/data/child@mzb-test-old", "destroy backup/data@mzb-test-new", "rollback backup/data@mzb-test-old")
 			}
 			if !reflect.DeepEqual(changes, want) {
 				t.Fatalf("mutations %q, want %q", changes, want)
@@ -440,10 +453,10 @@ func TestVerifyReceivedSnapshotRecursive(t *testing.T) {
 func TestCommonRecursiveSnapshotRequiresEverySourceDataset(t *testing.T) {
 	const list = "list -H -p -t snapshot -o name,guid,creation -s creation -r "
 	source := &fakeRunner{output: map[string]string{
-		list + "tank/data": "tank/data@mzb-test-old\t1\t1\ntank/data/child@mzb-test-old\t2\t1\ntank/data@mzb-test-new\t3\t2\ntank/data/child@mzb-test-new\t4\t2\n",
+		list + "tank/data": "tank/data@mzb-test-45abc\t1\t1\ntank/data/child@mzb-test-45abc\t2\t1\ntank/data@mzb-test-45abd\t3\t2\ntank/data/child@mzb-test-45abd\t4\t2\n",
 	}}
 	dest := &fakeRunner{output: map[string]string{
-		list + "backup/data": "backup/data@mzb-test-old\t1\t1\nbackup/data/child@mzb-test-old\t2\t1\nbackup/data@mzb-test-new\t3\t2\n",
+		list + "backup/data": "backup/data@mzb-test-45abc\t1\t1\nbackup/data/child@mzb-test-45abc\t2\t1\nbackup/data@mzb-test-45abd\t3\t2\n",
 	}}
 	sourceSnaps, err := listSnapshots(context.Background(), source, "tank/data", "test")
 	if err != nil {
@@ -454,7 +467,7 @@ func TestCommonRecursiveSnapshotRequiresEverySourceDataset(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := commonRecursiveSnapshot(sourceSnaps, destSnaps)
-	if got == nil || got.Name != "mzb-test-old" {
+	if got == nil || got.Name != "mzb-test-45abc" {
 		t.Fatalf("common recursive snapshot = %#v", got)
 	}
 	if len(source.calls) != 1 || len(dest.calls) != 1 {
@@ -463,39 +476,30 @@ func TestCommonRecursiveSnapshotRequiresEverySourceDataset(t *testing.T) {
 }
 
 func TestResetRecursiveReceivePreservesDestinationOnlyDatasets(t *testing.T) {
+	cfg := Config{Name: "test", Source: Source{Dataset: "tank/data"}, Dest: "backup/data", Recursive: true}
+	base := snapshot{Name: "mzb-test-old", GUID: 1, GUIDs: map[string]uint64{"": 1}}
+	target := snapshot{Name: "mzb-test-new", GUID: 2}
 	source := &fakeRunner{output: map[string]string{
-		"list -H -o name -r tank/data":             "tank/data\ntank/data/child\ntank/data/new\ntank/data/new/grandchild\n",
-		"list -H -t snapshot -o name -r tank/data": "tank/data@mzb-test-old\ntank/data/child@mzb-test-old\n",
+		"list -H -p -t snapshot -o name,guid -r tank/data":                               "tank/data@mzb-test-new 2\ntank/data/new@mzb-test-new 3\n",
+		"holds -H -r tank/data@mzb-test-old":                                             "tank/data@mzb-test-old mzb-test\n",
+		"list -H -p -t snapshot -o name,guid,userrefs -s createtxg -r tank/data":         "tank/data@mzb-test-old 1 1\ntank/data@mzb-test-new 2 0\n",
+		"get -H -p -o name,value guid tank/data/new@mzb-test-new tank/data@mzb-test-new": "tank/data/new@mzb-test-new 3\ntank/data@mzb-test-new 2\n",
 	}}
-	dest := &fakeRunner{
-		output: map[string]string{
-			"get -H -o name,value -r receive_resume_token backup/data": "backup/data\t-\nbackup/data/child\ttoken\n",
-			"list -H -o name -r backup/data":                           "backup/data\nbackup/data/child\nbackup/data/new\nbackup/data/new/grandchild\nbackup/data/destination-only\n",
-		},
-		outputValues: map[string][]string{
-			"list -H -t snapshot -o name -r backup/data": {
-				"backup/data@mzb-test-old\nbackup/data/child@mzb-test-old\nbackup/data/destination-only@mzb-test-old\n",
-				"backup/data/new@mzb-test-new\nbackup/data/new/grandchild@mzb-test-new\n",
-			},
-		},
-	}
-	cfg := Config{Source: Source{Dataset: "tank/data"}, Dest: "backup/data", Recursive: true}
-	if err := resetRecursiveReceive(context.Background(), source, dest, cfg, &snapshot{Name: "mzb-test-old"}, snapshot{Name: "mzb-test-new"}, logger{io.Discard}); err != nil {
+	dest := &fakeRunner{output: map[string]string{
+		"get -H -o name,value -r receive_resume_token backup/data":                          "backup/data token\n",
+		"holds -H -r backup/data@mzb-test-old":                                              "backup/data@mzb-test-old mzb-test\n",
+		"list -H -p -t snapshot,bookmark -o name,guid,userrefs -s createtxg -r backup/data": "backup/data@mzb-test-old 1 1\nbackup/data/new@mzb-test-new 3 0\nbackup/data/destination-only@keep 5 0\n",
+		"list -H -o name -r backup/data":                                                    "backup/data\nbackup/data/new\nbackup/data/destination-only\n",
+		"get -H -p -o value guid backup/data/new@mzb-test-new":                              "3",
+	}}
+	var protection recoveryHolds
+	defer protection.release()
+	if err := resetRecursiveReceive(context.Background(), source, dest, cfg, &base, target, &protection, logger{io.Discard}); err != nil {
 		t.Fatal(err)
 	}
 	calls := strings.Join(dest.calls, "\n")
-	for _, want := range []string{
-		"receive -A backup/data/child",
-		"rollback -r backup/data@mzb-test-old",
-		"rollback -r backup/data/child@mzb-test-old",
-		"destroy -r backup/data/new",
-	} {
-		if !strings.Contains(calls, want) {
-			t.Fatalf("missing %q in calls:\n%s", want, calls)
-		}
-	}
-	if strings.Contains(calls, "destination-only@") || strings.Contains(calls, "destroy -r backup/data/destination-only") || strings.Contains(calls, "destroy -r backup/data/new/grandchild") {
-		t.Fatalf("unexpected destructive call:\n%s", calls)
+	if !strings.Contains(calls, "receive -A backup/data") || !strings.Contains(calls, "destroy -r backup/data/new") || strings.Contains(calls, "destination-only") || strings.Contains(calls, "rollback -r") {
+		t.Fatalf("unexpected calls:\n%s", calls)
 	}
 }
 

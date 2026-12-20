@@ -281,7 +281,7 @@ func TestIntegrationGUIDMismatchAndUnownedDestinationBothModes(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			name := "mismatch-" + mode
 			source, dest, _ := resetDatasets(t, name)
-			realZFS(t, "snapshot", source+"@mzb-"+name+"-old")
+			realZFS(t, "snapshot", source+"@mzb-"+name+"-45abc")
 			realZFS(t, "create", dest)
 			cfg := integrationConfig(name, source, dest, remote, "")
 			cfg.Full = true
@@ -295,17 +295,17 @@ func TestIntegrationGUIDMismatchAndUnownedDestinationBothModes(t *testing.T) {
 			for prop, value := range ownershipValues(cfg) {
 				realZFS(t, "set", prop+"="+value, dest)
 			}
-			realZFS(t, "snapshot", dest+"@mzb-"+name+"-old")
+			realZFS(t, "snapshot", dest+"@mzb-"+name+"-45abc")
 			cfg.Full = false
 			if err := execute(context.Background(), cfg, logger{io.Discard}); err == nil || !strings.Contains(err.Error(), "no common snapshot") {
 				t.Fatalf("GUID mismatch error: %v", err)
 			}
 			cfg.Full = true
-			realZFS(t, "hold", "external-test", dest+"@mzb-"+name+"-old")
+			realZFS(t, "hold", "external-test", dest+"@mzb-"+name+"-45abc")
 			if err := execute(context.Background(), cfg, logger{io.Discard}); err == nil {
 				t.Fatal("--full bypassed an external destination hold")
 			}
-			realZFS(t, "release", "external-test", dest+"@mzb-"+name+"-old")
+			realZFS(t, "release", "external-test", dest+"@mzb-"+name+"-45abc")
 			if err := execute(context.Background(), cfg, logger{io.Discard}); err != nil {
 				t.Fatal(err)
 			}
@@ -399,6 +399,59 @@ func TestIntegrationIncompleteRecursiveBaseRequiresFullReplacement(t *testing.T)
 	assertProtected(t, cfg)
 }
 
+func TestIntegrationRecursiveFullPreservesOtherBackup(t *testing.T) {
+	requireIntegration(t)
+	source, dest, _ := resetDatasets(t, "web")
+	cfg := integrationConfig("web", source, dest, false, "")
+	cfg.Recursive = true
+	const other = "@mzb-web-db-45o2x"
+	realZFS(t, "snapshot", source+other)
+	realZFS(t, "hold", "mzb-web-db", source+other)
+	if err := execute(t.Context(), cfg, logger{io.Discard}); err != nil {
+		t.Fatal(err)
+	}
+	assertProtected(t, cfg)
+	if realZFS(t, "get", "-H", "-p", "-o", "value", "guid", source+other) != realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+other) {
+		t.Fatal("unrelated backup snapshot was replaced")
+	}
+}
+
+func TestIntegrationPreservesUnrelatedReceive(t *testing.T) {
+	requireIntegration(t)
+	name := "manual-receive"
+	source, dest, mount := resetDatasets(t, name)
+	cfg := integrationConfig(name, source, dest, false, "")
+	cfg.Recursive = true
+	realZFS(t, "set", "recordsize=8K", source)
+	if err := execute(t.Context(), cfg, logger{io.Discard}); err != nil {
+		t.Fatal(err)
+	}
+	base := assertProtected(t, cfg)
+	pending := snapshotName(name, time.Now(), []snapshot{base})
+	realZFS(t, "snapshot", source+"@"+pending)
+	writeData(t, mount, "manual", strings.Repeat("payload", 1<<17))
+	realZFS(t, "snapshot", source+"@manual")
+	stream, err := exec.Command("/usr/sbin/zfs", "send", "-i", source+"@"+base.Name, source+"@manual").Output()
+	if err != nil || len(stream) <= 65536 {
+		t.Fatalf("cannot build manual stream: size=%d err=%v", len(stream), err)
+	}
+	recv := exec.Command("/usr/sbin/zfs", "receive", "-s", "-u", dest)
+	recv.Stdin = bytes.NewReader(stream[:65536])
+	if err := recv.Run(); err == nil {
+		t.Fatal("truncated receive unexpectedly succeeded")
+	}
+	token := realZFS(t, "get", "-H", "-o", "value", "receive_resume_token", dest)
+	if token == "-" || token == "" {
+		t.Fatal("missing manual resume token")
+	}
+	if err := execute(t.Context(), cfg, logger{io.Discard}); err == nil || !strings.Contains(err.Error(), "outside the incremental retry stream") {
+		t.Fatalf("manual receive was not rejected: %v", err)
+	}
+	if realZFS(t, "get", "-H", "-o", "value", "receive_resume_token", dest) != token {
+		t.Fatal("unrelated receive token was changed")
+	}
+}
+
 func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	requireIntegration(t)
 	withInterval(t, 0)
@@ -454,6 +507,14 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	assertProtected(t, cfg)
 	realZFS(t, "list", dest+"/archive@keep")
 	realZFS(t, "list", dest+"/whm@between")
+	if strings.Contains(string(commands), "rollback -r ") || !strings.Contains(string(commands), "hold mzb-recovery-") {
+		t.Fatal("recovery must protect source snapshots and avoid recursive rollback")
+	}
+	for _, path := range []string{source + "/whm@between", source + "@" + target.Name, source + "/whm@" + target.Name} {
+		if strings.Contains(realZFS(t, "holds", "-H", path), "mzb-recovery-") {
+			t.Fatalf("temporary hold remains on %s", path)
+		}
+	}
 	if err := verifyReceivedSnapshot(ctx, localZFS{}, localZFS{}, cfg, target); err != nil {
 		t.Fatal(err)
 	}
@@ -975,14 +1036,14 @@ func TestIntegrationCLIOptions(t *testing.T) {
 	name := "cli-full"
 	source, dest, mount := resetDatasets(t, name)
 	writeData(t, mount, "payload", "full replacement through public CLI")
-	realZFS(t, "snapshot", source+"@mzb-"+name+"-old")
+	realZFS(t, "snapshot", source+"@mzb-"+name+"-45abc")
 	realZFS(t, "create", dest)
 	cfg := integrationConfig(name, source, dest, false, "")
 	cfg.Full = true
 	for prop, value := range ownershipValues(cfg) {
 		realZFS(t, "set", prop+"="+value, dest)
 	}
-	realZFS(t, "snapshot", dest+"@mzb-"+name+"-old")
+	realZFS(t, "snapshot", dest+"@mzb-"+name+"-45abc")
 	cmd := exec.Command(binary, "--name", name, "--source", source, "--dest", dest, "--full", "--skip-intermediate")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("CLI --full failed: %v\n%s", err, out)

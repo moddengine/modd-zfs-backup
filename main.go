@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -510,8 +509,10 @@ func execute(ctx context.Context, cfg Config, l logger) error {
 	replaceDest := false
 	mode := modeFull
 	total := int64(0)
+	var protection recoveryHolds
+	defer protection.release()
 	if resume.Token != "" {
-		target, total, mode, err = prepareResume(ctx, sourceRunner, destRunner, cfg, sourceSnaps, base, resume, l)
+		target, total, mode, err = prepareResume(ctx, sourceRunner, destRunner, cfg, sourceSnaps, base, resume, &protection, l)
 		if err != nil {
 			startHealthcheck(ctx, cfg, l)
 			if mode != modeRetry {
@@ -610,7 +611,7 @@ func execute(ctx context.Context, cfg Config, l logger) error {
 				break
 			}
 			l.warn("send", "SSH connection was lost; resetting partial recursive receive before retry")
-			if resetErr := resetRecursiveReceive(ctx, sourceRunner, destRunner, cfg, base, *target, l); resetErr != nil {
+			if resetErr := resetRecursiveReceive(ctx, sourceRunner, destRunner, cfg, base, *target, &protection, l); resetErr != nil {
 				err = errors.Join(err, fmt.Errorf("prepare recursive retry: %w", resetErr))
 				break
 			}
@@ -641,6 +642,9 @@ func execute(ctx context.Context, cfg Config, l logger) error {
 	if err := verifyReceivedSnapshot(ctx, sourceRunner, destRunner, cfg, *target); err != nil {
 		return failRun(ctx, cfg, l, started, "receive", target.Name, err, true)
 	}
+	if err := protection.verify(ctx, destRunner, cfg.Dest); err != nil {
+		return failRun(ctx, cfg, l, started, "receive", target.Name, err, true)
+	}
 
 	tag := "mzb-" + cfg.Name
 	if err := ensureHold(ctx, sourceRunner, tag, cfg.Source.Dataset+"@"+target.Name, cfg.Recursive, "hold-source", l); err != nil {
@@ -649,6 +653,7 @@ func execute(ctx context.Context, cfg Config, l logger) error {
 	if err := ensureHold(ctx, destRunner, tag, cfg.Dest+"@"+target.Name, cfg.Recursive, "hold-dest", l); err != nil {
 		return failRun(ctx, cfg, l, started, "hold-dest", target.Name, err, true)
 	}
+	protection.release()
 	cleanup(ctx, sourceRunner, tag, cfg.Source.Dataset, sourceSnaps, target.Name, cfg.Recursive, "cleanup-source", l)
 	destTag := tag
 	if cfg.Recursive && mode == modeFull {
@@ -761,6 +766,51 @@ func encryptedSource(ctx context.Context, runner ZFSRunner, dataset string) (boo
 	return false, nil
 }
 
+var (
+	compactStampRE = regexp.MustCompile(`^[1-9a-z][0-9a-z]{4,10}$`)
+	legacyStampRE  = regexp.MustCompile(`^[1-9][0-9]{18}$`)
+	collisionRE    = regexp.MustCompile(`^[1-9][0-9]*$`)
+)
+
+// Snapshot names have a compact timestamp and optional collision number.
+// Older releases used a decimal UnixNano timestamp without a collision number.
+func snapshotOwner(short string, created int64) string {
+	i := strings.LastIndexByte(short, '-')
+	if i < 0 {
+		return ""
+	}
+	owner, last := short[:i], short[i+1:]
+	stamp := compactStampRE.MatchString(last) || legacyStampRE.MatchString(last)
+	if j := strings.LastIndexByte(owner, '-'); j >= 0 && collisionRE.MatchString(last) && compactStampRE.MatchString(owner[j+1:]) {
+		if !stamp {
+			return owner[:j]
+		}
+		// A large collision number can also be a timestamp for a longer
+		// backup name. Only claim it when the creation time disambiguates.
+		left := matchesCreation(owner[j+1:], created)
+		right := matchesCreation(last, created)
+		if left == right {
+			return ""
+		}
+		if left {
+			return owner[:j]
+		}
+	}
+	if stamp {
+		return owner
+	}
+	return ""
+}
+
+func matchesCreation(stamp string, created int64) bool {
+	if legacyStampRE.MatchString(stamp) {
+		ns, err := strconv.ParseInt(stamp, 10, 64)
+		return err == nil && ns/1e9 >= created-256 && ns/1e9 <= created+256
+	}
+	bucket, err := strconv.ParseInt(stamp, 36, 64)
+	return err == nil && bucket >= created/256-1 && bucket <= created/256+1
+}
+
 func listSnapshots(ctx context.Context, runner ZFSRunner, dataset, name string) ([]snapshot, error) {
 	out, err := runner.Output(ctx, "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid,creation", "-s", "creation", "-r", dataset)
 	if err != nil {
@@ -782,6 +832,9 @@ func listSnapshots(ctx context.Context, runner ZFSRunner, dataset, name string) 
 		created, timeErr := strconv.ParseInt(fields[2], 10, 64)
 		if guidErr != nil || timeErr != nil {
 			return nil, fmt.Errorf("invalid zfs snapshot listing %q", line)
+		}
+		if snapshotOwner(strings.TrimPrefix(snapName, "mzb-"), created) != name {
+			continue
 		}
 		if byName[snapName] == nil {
 			byName[snapName] = map[string]uint64{}
@@ -927,33 +980,18 @@ func listDatasetNames(ctx context.Context, runner ZFSRunner, root string) ([]str
 	return strings.Fields(string(out)), nil
 }
 
-func snapshotDatasets(ctx context.Context, runner ZFSRunner, root, name string) (map[string]bool, error) {
-	out, err := runner.Output(ctx, "list", "-H", "-t", "snapshot", "-o", "name", "-r", root)
-	if err != nil {
-		return nil, err
-	}
-	result := map[string]bool{}
-	suffix := "@" + name
-	for _, path := range strings.Fields(string(out)) {
-		if strings.HasSuffix(path, suffix) {
-			result[strings.TrimSuffix(path, suffix)] = true
-		}
-	}
-	return result, nil
-}
-
-func resetRecursiveReceive(ctx context.Context, source, dest ZFSRunner, cfg Config, base *snapshot, target snapshot, l logger) error {
+func resetRecursiveReceive(ctx context.Context, source, dest ZFSRunner, cfg Config, base *snapshot, target snapshot, protection *recoveryHolds, l logger) error {
 	resume, err := destinationResume(ctx, dest, cfg.Dest, true)
 	if err != nil {
 		return err
 	}
-	if resume.Token != "" {
-		l.warn("send", "aborting partial receive on %s before retry", resume.Dest)
-		if err := dest.Run(ctx, "receive", "-A", resume.Dest); err != nil {
-			return err
-		}
-	}
 	if base == nil {
+		if resume.Token != "" {
+			l.warn("send", "aborting partial receive on %s before retry", resume.Dest)
+			if err := dest.Run(ctx, "receive", "-A", resume.Dest); err != nil {
+				return err
+			}
+		}
 		exists, err := datasetExists(ctx, dest, cfg.Dest)
 		if err != nil || !exists {
 			return err
@@ -962,61 +1000,48 @@ func resetRecursiveReceive(ctx context.Context, source, dest ZFSRunner, cfg Conf
 		return dest.Run(ctx, "destroy", "-r", cfg.Dest)
 	}
 
-	sourceDatasets, err := listDatasetNames(ctx, source, cfg.Source.Dataset)
-	if err != nil {
+	// Newly created snapshots only have the root GUID until the first retry.
+	if len(target.GUIDs) == 0 {
+		guids, err := snapshotGUIDs(ctx, source, cfg.Source.Dataset, target.Name)
+		if err != nil {
+			return err
+		}
+		if guids[cfg.Source.Dataset] != target.GUID {
+			return errors.New("source snapshot changed before retry")
+		}
+		target.GUIDs = make(map[string]uint64, len(guids))
+		for path, guid := range guids {
+			target.GUIDs[strings.TrimPrefix(path, cfg.Source.Dataset)] = guid
+		}
+	}
+	if err := restartFromHeldBase(ctx, source, dest, cfg, base, &target, resume, "", protection, l); err != nil {
 		return err
 	}
+
+	// Children first created by this running transfer have no base to roll
+	// back to. Only remove a completed new subtree with the expected GUID.
 	destDatasets, err := listDatasetNames(ctx, dest, cfg.Dest)
 	if err != nil {
 		return err
 	}
-	sourceBase, err := snapshotDatasets(ctx, source, cfg.Source.Dataset, base.Name)
-	if err != nil {
-		return err
-	}
-	destBase, err := snapshotDatasets(ctx, dest, cfg.Dest, base.Name)
-	if err != nil {
-		return err
-	}
-	destTarget, err := snapshotDatasets(ctx, dest, cfg.Dest, target.Name)
-	if err != nil {
-		return err
-	}
-	destExists := map[string]bool{}
-	for _, dataset := range destDatasets {
-		destExists[dataset] = true
-	}
 	var removed []string
-	for _, sourceDataset := range sourceDatasets {
-		destDataset := cfg.Dest + strings.TrimPrefix(sourceDataset, cfg.Source.Dataset)
-		if !destExists[destDataset] {
+	for _, dataset := range destDatasets {
+		suffix := strings.TrimPrefix(dataset, cfg.Dest)
+		if base.GUIDs[suffix] != 0 || target.GUIDs[suffix] == 0 {
 			continue
 		}
-		skip := false
-		for _, parent := range removed {
-			skip = skip || strings.HasPrefix(destDataset, parent+"/")
-		}
-		if skip {
+		if slices.ContainsFunc(removed, func(parent string) bool { return strings.HasPrefix(dataset, parent+"/") }) {
 			continue
 		}
-		if !sourceBase[sourceDataset] {
-			if !destTarget[destDataset] {
-				return fmt.Errorf("cannot safely reset new destination dataset %s", destDataset)
-			}
-			l.warn("send", "removing partially replicated dataset %s before retry", destDataset)
-			if err := dest.Run(ctx, "destroy", "-r", destDataset); err != nil {
-				return err
-			}
-			removed = append(removed, destDataset)
-			continue
+		guid, err := snapshotGUID(ctx, dest, dataset+"@"+target.Name)
+		if err != nil || guid != target.GUIDs[suffix] {
+			return fmt.Errorf("cannot safely reset new destination dataset %s", dataset)
 		}
-		if !destBase[destDataset] {
-			return fmt.Errorf("destination dataset %s is missing base snapshot %s", destDataset, base.Name)
-		}
-		l.warn("send", "rolling back %s to %s before retry", destDataset, base.Name)
-		if err := dest.Run(ctx, "rollback", "-r", destDataset+"@"+base.Name); err != nil {
+		l.warn("send", "removing partially replicated dataset %s before retry", dataset)
+		if err := dest.Run(ctx, "destroy", "-r", dataset); err != nil {
 			return err
 		}
+		removed = append(removed, dataset)
 	}
 	return nil
 }
@@ -1153,11 +1178,33 @@ func expiredResumeTarget(err error) string {
 	return name
 }
 
-var errRestartRecursive = errors.New("cannot resume an individual stream of a recursive backup")
+type recursiveRestartError struct {
+	targetName string
+	livePath   string // relative to the source root, empty for an expired target
+}
 
-func prepareResume(ctx context.Context, source, dest ZFSRunner, cfg Config, snaps []snapshot, base *snapshot, resume resumeState, l logger) (*snapshot, int64, runMode, error) {
+func (e *recursiveRestartError) Error() string {
+	if e.livePath == "" {
+		return fmt.Sprintf("cannot resume recursive backup: source snapshot %s no longer exists", e.targetName)
+	}
+	return fmt.Sprintf("cannot resume %s outside its recursive replication stream", e.targetName)
+}
+
+func validateRecoveryTarget(livePath string, sent map[string]uint64, target *snapshot, skipIntermediate bool) error {
+	if livePath == "" {
+		return nil
+	}
+	_, name, _ := strings.Cut(livePath, "@")
+	if sent[livePath] == 0 || (skipIntermediate && name != target.Name) {
+		return fmt.Errorf("resume target %q is outside the incremental retry stream", livePath)
+	}
+	return nil
+}
+
+func prepareResume(ctx context.Context, source, dest ZFSRunner, cfg Config, snaps []snapshot, base *snapshot, resume resumeState, protection *recoveryHolds, l logger) (*snapshot, int64, runMode, error) {
 	target, total, err := validateResumeToken(ctx, source, cfg, snaps, resume)
-	if !errors.Is(err, errRestartRecursive) || base == nil || len(snaps) == 0 {
+	var restartErr *recursiveRestartError
+	if !errors.As(err, &restartErr) || base == nil || len(snaps) == 0 {
 		return target, total, modeResume, err
 	}
 	target = &snaps[len(snaps)-1]
@@ -1166,7 +1213,7 @@ func prepareResume(ctx context.Context, source, dest ZFSRunner, cfg Config, snap
 		return nil, 0, modeRetry, err
 	}
 	l.warn("resume", "%v; checking held snapshot %s for incremental retry", err, base.Name)
-	if resetErr := restartFromHeldBase(ctx, source, dest, cfg, base, target, resume, l); resetErr != nil {
+	if resetErr := restartFromHeldBase(ctx, source, dest, cfg, base, target, resume, restartErr.livePath, protection, l); resetErr != nil {
 		return nil, 0, modeRetry, fmt.Errorf("cannot restart from %s: %w", base.Name, resetErr)
 	}
 	return target, 0, modeRetry, nil
@@ -1174,23 +1221,27 @@ func prepareResume(ctx context.Context, source, dest ZFSRunner, cfg Config, snap
 
 // Unlike a disconnect during our own send, saved progress at startup may belong
 // to an older run. Never destroy datasets or roll back unverified snapshots.
-func restartFromHeldBase(ctx context.Context, source, dest ZFSRunner, cfg Config, base, target *snapshot, resume resumeState, l logger) error {
+func restartFromHeldBase(ctx context.Context, source, dest ZFSRunner, cfg Config, base, target *snapshot, resume resumeState, livePath string, protection *recoveryHolds, l logger) error {
 	tag := "mzb-" + cfg.Name
 	sent, err := recoverySnapshots(ctx, source, cfg.Source.Dataset, tag, base, target, true)
 	if err != nil {
+		return err
+	}
+	if err := validateRecoveryTarget(livePath, sent, target, cfg.SkipIntermediate); err != nil {
 		return err
 	}
 	received, err := recoverySnapshots(ctx, dest, cfg.Dest, tag, base, target, false)
 	if err != nil {
 		return err
 	}
-	rollback := map[string]bool{}
 	for path, guid := range received {
-		suffix, name, _ := strings.Cut(path, "@")
-		if sent[path] != guid || (cfg.SkipIntermediate && name != target.Name) {
+		_, name, _ := strings.Cut(path, "@")
+		if sent[path] != guid || strings.Contains(name, "%") || (cfg.SkipIntermediate && name != target.Name) {
 			return fmt.Errorf("refusing to discard unexpected snapshot %s%s", cfg.Dest, path)
 		}
-		rollback[cfg.Dest+suffix] = true
+	}
+	if err := protection.pin(ctx, source, cfg.Source.Dataset, received, target, l); err != nil {
+		return err
 	}
 	current, err := destinationResume(ctx, dest, cfg.Dest, true)
 	if err != nil {
@@ -1199,22 +1250,15 @@ func restartFromHeldBase(ctx context.Context, source, dest ZFSRunner, cfg Config
 	if current != resume {
 		return errors.New("saved receive changed during validation")
 	}
-	l.warn("resume", "aborting partial receive on %s to retry from %s", resume.Dest, base.Name)
-	if err := dest.Run(ctx, "receive", "-A", resume.Dest); err != nil {
-		return err
-	}
-	for _, dataset := range slices.Backward(slices.Sorted(maps.Keys(rollback))) {
-		path := dataset + "@" + base.Name
-		l.warn("resume", "rolling back partially received snapshots to %s", path)
-		if err := dest.Run(ctx, "rollback", "-r", path); err != nil {
+	if resume.Token != "" {
+		l.warn("resume", "aborting partial receive on %s to retry from %s", resume.Dest, base.Name)
+		if err := dest.Run(ctx, "receive", "-A", resume.Dest); err != nil {
 			return err
 		}
 	}
-	return nil
+	return rollbackRecoverySnapshots(ctx, dest, cfg.Dest, base, received, l)
 }
 
-// Compare snapshots by dataset relative to the replication root. Creation
-// timestamps can tie, so use each pool's transaction ordering for its range.
 func recoverySnapshots(ctx context.Context, runner ZFSRunner, root, tag string, base, target *snapshot, source bool) (map[string]uint64, error) {
 	holds, err := runner.Output(ctx, "holds", "-H", "-r", root+"@"+base.Name)
 	if err != nil {
@@ -1232,9 +1276,15 @@ func recoverySnapshots(ctx context.Context, runner ZFSRunner, root, tag string, 
 			return nil, fmt.Errorf("missing hold %s on %s", tag, path)
 		}
 	}
+	return recoverySnapshotRange(ctx, runner, root, base, target, source)
+}
+
+// Compare snapshots by dataset relative to the replication root. Creation
+// timestamps can tie, so use each pool's transaction ordering for its range.
+func recoverySnapshotRange(ctx context.Context, runner ZFSRunner, root string, base, target *snapshot, source bool) (map[string]uint64, error) {
 	types := "snapshot"
 	if !source {
-		// rollback -r would also destroy newer bookmarks.
+		// A newer bookmark prevents a plain rollback to the base.
 		types = "snapshot,bookmark"
 	}
 	out, err := runner.Output(ctx, "list", "-H", "-p", "-t", types, "-o", "name,guid,userrefs", "-s", "createtxg", "-r", root)
@@ -1314,10 +1364,11 @@ func validateResumeToken(ctx context.Context, runner ZFSRunner, cfg Config, snap
 		if strings.HasPrefix(short, "mzb-") && (len(snaps) == 0 || short != snaps[len(snaps)-1].Name) {
 			return nil, 0, fmt.Errorf("resume token targets %q, not this backup", toName)
 		}
-		if err != nil {
-			return nil, 0, fmt.Errorf("%w: source snapshot %s no longer exists", errRestartRecursive, toName)
+		restart := &recursiveRestartError{targetName: toName}
+		if err == nil {
+			restart.livePath = strings.TrimPrefix(toName, cfg.Source.Dataset)
 		}
-		return nil, 0, fmt.Errorf("%w: %s", errRestartRecursive, toName)
+		return nil, 0, restart
 	}
 	for i := range snaps {
 		if snaps[i].Name == short {
