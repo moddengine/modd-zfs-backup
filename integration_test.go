@@ -399,6 +399,66 @@ func TestIntegrationIncompleteRecursiveBaseRequiresFullReplacement(t *testing.T)
 	assertProtected(t, cfg)
 }
 
+func TestIntegrationExpiredRecursiveResume(t *testing.T) {
+	requireIntegration(t)
+	withInterval(t, 0)
+	name := "expired-resume"
+	source, dest, mount := resetDatasets(t, name)
+	child := filepath.Join(mount, "whm")
+	realZFS(t, "create", "-o", "mountpoint="+child, "-o", "recordsize=8K", source+"/whm")
+	cfg := integrationConfig(name, source, dest, true, "")
+	cfg.Recursive = true
+	ctx := context.Background()
+	if err := execute(ctx, cfg, logger{io.Discard}); err != nil {
+		t.Fatal(err)
+	}
+	base := assertProtected(t, cfg)
+	realZFS(t, "create", dest+"/archive")
+	realZFS(t, "snapshot", dest+"/archive@keep")
+	realZFS(t, "snapshot", source+"/whm@between")
+	payload := make([]byte, 2<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(child, "payload"), payload, 0644); err != nil {
+		t.Fatal(err)
+	}
+	hourly := source + "/whm@autosnap_2026-12-13_04:00:07_hourly"
+	realZFS(t, "snapshot", hourly)
+	setFault(t, "receive-fail")
+	if err := execute(ctx, cfg, logger{io.Discard}); err == nil {
+		t.Fatal("interrupted receive succeeded")
+	}
+	clearFault(t)
+	resume, err := destinationResume(ctx, localZFS{}, dest, true)
+	if err != nil || resume.Dest != dest+"/whm" {
+		t.Fatalf("expected interrupted child receive, got %q, %v", resume.Dest, err)
+	}
+	realZFS(t, "destroy", hourly)
+	snaps := matchingSnapshots(t, source, name)
+	if len(snaps) != 2 {
+		t.Fatalf("expected base and pending snapshot, got %v", snaps)
+	}
+	target := snaps[1]
+	if err := os.WriteFile(commandLog, nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if err := execute(ctx, cfg, logger{&logs}); err != nil {
+		t.Fatalf("restart failed: %v\n%s", err, logs.String())
+	}
+	commands, err := os.ReadFile(commandLog)
+	if err != nil || !strings.Contains(string(commands), "send -R -I "+source+"@"+base.Name+" "+source+"@"+target.Name) || strings.Contains(logs.String(), "SSH command failed") {
+		t.Fatalf("expected incremental retry without SSH reconnect: %v\n%s", err, logs.String())
+	}
+	assertProtected(t, cfg)
+	realZFS(t, "list", dest+"/archive@keep")
+	realZFS(t, "list", dest+"/whm@between")
+	if err := verifyReceivedSnapshot(ctx, localZFS{}, localZFS{}, cfg, target); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestIntegrationRecursiveRemoteDisconnectRetries(t *testing.T) {
 	requireIntegration(t)
 	withInterval(t, 0)

@@ -226,6 +226,18 @@ snapshot. On the destination, configure Sanoid with
 `autosnap=no` and `autoprune=yes`: creating destination-only snapshots still
 causes non-recursive backups to stop and recursive receives may remove them.
 
+If a recursive backup stops partway through a child dataset or intermediate
+snapshot, the next run can restart the incremental transfer from the last common
+`mzb-<name>-…` snapshot. This also works when the source has pruned the snapshot
+named by the resume token. The pending backup snapshot must still exist, and
+the base snapshot must have matching GUIDs and the backup's hold on both sides.
+
+Before aborting the saved receive, the tool checks which destination snapshots
+it would roll back. It only discards unheld snapshots that it can match to the
+source and send again. A newer bookmark or an unmatched snapshot, including an
+already received intermediate that has since expired on the source, stops
+automatic recovery. Inspect those entries before considering a manual rollback.
+
 Logs go to stderr in a journald-friendly format. `--healthcheck-url` enables
 `/start`, success, and `/fail` lifecycle pings; success and failure pings include
 up to 100 kB of the run log. Minimum-interval and concurrent run skips make no

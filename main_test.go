@@ -309,6 +309,101 @@ func TestResumeTokenSafety(t *testing.T) {
 	}
 }
 
+func TestRestartRecursiveReceive(t *testing.T) {
+	cfg := Config{Name: "test", Source: Source{Dataset: "tank/data"}, Dest: "backup/data", Recursive: true}
+	base := snapshot{Name: "mzb-test-old", GUID: 1, GUIDs: map[string]uint64{"": 1, "/child": 2}}
+	target := snapshot{Name: "mzb-test-new", GUID: 4, GUIDs: map[string]uint64{"": 4, "/child": 5}}
+	resume := resumeState{Token: "token", Dest: "backup/data/child"}
+	const srcList = "list -H -p -t snapshot -o name,guid,userrefs -s createtxg -r "
+	const dstList = "list -H -p -t snapshot,bookmark -o name,guid,userrefs -s createtxg -r "
+	const token = "get -H -o name,value -r receive_resume_token backup/data"
+	const expired = "cannot resume send: 'tank/data/child@autosnap_hourly' used in the initial send no longer exists"
+	for _, tc := range []struct {
+		name      string
+		wantRetry bool
+	}{
+		{"expired", true}, {"live-child", true}, {"missing-source-hold", false},
+		{"missing-child-hold", false}, {"unrelated-snapshot", false}, {"held-intermediate", false},
+		{"changed-token", false}, {"ssh-failure", false}, {"wrong-dataset", false},
+		{"no-base", false}, {"no-new-target", false}, {"abort-failed", false},
+		{"bookmark", false}, {"wrong-guid", false}, {"wrong-backup", false}, {"skip-intermediate", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := cfg
+			runner := func(root, list string) *fakeRunner {
+				return &fakeRunner{output: map[string]string{
+					"holds -H -r " + root + "@mzb-test-old": root + "@mzb-test-old\tmzb-test\n" + root + "/child@mzb-test-old\tmzb-test\n",
+					list + root:                             root + "@mzb-test-old 1 1\n" + root + "/child@mzb-test-old 2 1\n" + root + "/child@between 3 0\n" + root + "@mzb-test-new 4 0\n",
+				}, errors: map[string]error{}}
+			}
+			source, dest := runner(cfg.Source.Dataset, srcList), runner(cfg.Dest, dstList)
+			source.output[srcList+cfg.Source.Dataset] += "tank/data/child@mzb-test-new 5 0\n"
+			dest.output[token] = "backup/data/child token\n"
+			sendErr := &commandError{Program: "ssh", ExitCode: 255, Stderr: expired, Err: errors.New("exit status 255")}
+			source.errors["send -nP -t token"] = sendErr
+			common := &base
+			snaps := []snapshot{base, target}
+			switch tc.name {
+			case "live-child":
+				delete(source.errors, "send -nP -t token")
+				source.output["send -nP -t token"] = "toname = tank/data/child@mzb-test-new\nsize = 10\n"
+			case "missing-source-hold":
+				delete(source.output, "holds -H -r tank/data@mzb-test-old")
+			case "missing-child-hold":
+				dest.output["holds -H -r backup/data@mzb-test-old"] = "backup/data@mzb-test-old mzb-test\n"
+			case "unrelated-snapshot":
+				dest.output[dstList+cfg.Dest] += "backup/data/child@keep 8 0\n"
+			case "bookmark":
+				dest.output[dstList+cfg.Dest] += "backup/data/child#keep 8 -\n"
+			case "wrong-guid":
+				dest.output[dstList+cfg.Dest] = strings.ReplaceAll(dest.output[dstList+cfg.Dest], "between 3 0", "between 8 0")
+			case "wrong-backup":
+				sendErr.Stderr = strings.ReplaceAll(expired, "autosnap_hourly", "mzb-other-new")
+			case "skip-intermediate":
+				cfg.SkipIntermediate = true
+			case "held-intermediate":
+				dest.output[dstList+cfg.Dest] = strings.ReplaceAll(dest.output[dstList+cfg.Dest], "between 3 0", "between 3 1")
+			case "changed-token":
+				dest.output[token] = "backup/data/child different\n"
+			case "ssh-failure":
+				sendErr.Stderr = "connection reset"
+			case "wrong-dataset":
+				sendErr.Stderr = strings.ReplaceAll(expired, "/child@", "/other@")
+			case "no-base":
+				common = nil
+			case "no-new-target":
+				snaps = snaps[:1]
+			case "abort-failed":
+				dest.errors["receive -A backup/data/child"] = errors.New("abort failed")
+			}
+			got, total, mode, err := prepareResume(context.Background(), source, dest, cfg, snaps, common, resume, logger{io.Discard})
+			if tc.wantRetry {
+				if err != nil || mode != modeRetry || got == nil || got.GUID != target.GUID || total != 0 {
+					t.Fatalf("target=%v mode=%s total=%d err=%v", got, mode, total, err)
+				}
+			} else if err == nil {
+				t.Fatal("unsafe restart accepted")
+			}
+			var changes []string
+			for _, call := range dest.calls {
+				if strings.HasPrefix(call, "receive ") || strings.HasPrefix(call, "rollback ") || strings.HasPrefix(call, "destroy ") {
+					changes = append(changes, call)
+				}
+			}
+			var want []string
+			if tc.wantRetry || tc.name == "abort-failed" {
+				want = append(want, "receive -A backup/data/child")
+			}
+			if tc.wantRetry {
+				want = append(want, "rollback -r backup/data/child@mzb-test-old", "rollback -r backup/data@mzb-test-old")
+			}
+			if !reflect.DeepEqual(changes, want) {
+				t.Fatalf("mutations %q, want %q", changes, want)
+			}
+		})
+	}
+}
+
 func TestDestinationResumeFindsChild(t *testing.T) {
 	runner := &fakeRunner{output: map[string]string{
 		"get -H -o name,value -r receive_resume_token backup/data": "backup/data\t-\nbackup/data/child\ttoken\n",
