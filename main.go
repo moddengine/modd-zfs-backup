@@ -1234,11 +1234,8 @@ func restartFromHeldBase(ctx context.Context, source, dest ZFSRunner, cfg Config
 	if err != nil {
 		return err
 	}
-	for path, guid := range received {
-		_, name, _ := strings.Cut(path, "@")
-		if sent[path] != guid || strings.Contains(name, "%") || (cfg.SkipIntermediate && name != target.Name) {
-			return fmt.Errorf("refusing to discard unexpected snapshot %s%s", cfg.Dest, path)
-		}
+	if err := selectRecoveryRollbacks(cfg, target, sent, received); err != nil {
+		return err
 	}
 	if err := protection.pin(ctx, source, cfg.Source.Dataset, received, target, l); err != nil {
 		return err
@@ -1257,6 +1254,36 @@ func restartFromHeldBase(ctx context.Context, source, dest ZFSRunner, cfg Config
 		}
 	}
 	return rollbackRecoverySnapshots(ctx, dest, cfg.Dest, base, received, l)
+}
+
+// A recursive receive can finish the parent before it stops on a child.
+// Leave completed datasets intact, including intermediates since pruned on
+// the source. A non-forced receive can skip streams it already has by GUID.
+func selectRecoveryRollbacks(cfg Config, target *snapshot, sent, received map[string]uint64) error {
+	complete := make(map[string]bool)
+	for suffix, guid := range target.GUIDs {
+		path := suffix + "@" + target.Name
+		if guid != 0 && received[path] == guid && sent[path] == guid {
+			complete[suffix] = true
+		}
+	}
+	for path, guid := range sent {
+		suffix, _, _ := strings.Cut(path, "@")
+		if complete[suffix] && !cfg.SkipIntermediate && received[path] != guid {
+			return fmt.Errorf("missing or mismatched intermediate on completed dataset: %s%s", cfg.Dest, path)
+		}
+	}
+	for path, guid := range received {
+		suffix, name, _ := strings.Cut(path, "@")
+		if complete[suffix] {
+			delete(received, path)
+			continue
+		}
+		if sent[path] != guid || strings.Contains(name, "%") || (cfg.SkipIntermediate && name != target.Name) {
+			return fmt.Errorf("refusing to discard unexpected snapshot %s%s", cfg.Dest, path)
+		}
+	}
+	return nil
 }
 
 func recoverySnapshots(ctx context.Context, runner ZFSRunner, root, tag string, base, target *snapshot, source bool) (map[string]uint64, error) {
@@ -1322,6 +1349,9 @@ func recoverySnapshotRange(ctx context.Context, runner ZFSRunner, root string, b
 		}
 		if !started[suffix] || (source && finished[suffix]) {
 			continue
+		}
+		if finished[suffix] {
+			return nil, fmt.Errorf("unexpected snapshot after recovery target: %s", f[0])
 		}
 		if !source && f[2] != "0" {
 			return nil, fmt.Errorf("refusing to discard held snapshot %s", f[0])

@@ -236,11 +236,16 @@ named by the resume token. The pending backup snapshot must still exist, and
 the base snapshot must have matching GUIDs and the backup's hold on both sides.
 
 For a live token, the target must be part of the pending incremental stream.
+If the parent or a sibling has already received the pending backup snapshot
+and all intermediates in the retry stream with matching GUIDs, recovery leaves
+that dataset intact. It can keep an hourly snapshot that has since expired
+on the source.
+
 Before aborting the saved receive, the tool temporarily holds the source copies
 of the snapshots it needs to resend and checks their GUIDs. It rechecks the
-destination, removes matching unheld snapshots individually and uses plain
-`zfs rollback`. A newer bookmark or an unmatched snapshot, including an already
-received intermediate that has since expired on the source, stops recovery.
+destination, removes matching unheld snapshots individually on incomplete
+datasets and uses plain `zfs rollback`. A newer bookmark or an unmatched
+snapshot on a dataset that needs rollback stops recovery.
 Avoid changing the destination while a backup is running.
 
 Temporary holds use a unique `mzb-recovery-` tag. The tool verifies the restored

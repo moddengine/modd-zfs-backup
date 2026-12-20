@@ -322,12 +322,14 @@ func TestRestartRecursiveReceive(t *testing.T) {
 		name      string
 		wantRetry bool
 	}{
-		{"expired", true}, {"live-child", true}, {"missing-source-hold", false},
+		{"expired", true}, {"expired-recursive-hourly", true}, {"live-child", true}, {"missing-source-hold", false},
 		{"missing-child-hold", false}, {"unrelated-snapshot", false}, {"held-intermediate", false},
 		{"changed-token", false}, {"ssh-failure", false}, {"wrong-dataset", false},
 		{"no-base", false}, {"no-new-target", false}, {"abort-failed", false},
 		{"bookmark", false}, {"wrong-guid", false}, {"wrong-backup", false}, {"skip-intermediate", false},
 		{"manual-after-target", false}, {"pruned-before-hold", false},
+		{"parent-partial", false}, {"parent-wrong-guid", false}, {"parent-newer", false},
+		{"parent-missing-intermediate", false}, {"parent-wrong-intermediate", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := cfg
@@ -342,13 +344,35 @@ func TestRestartRecursiveReceive(t *testing.T) {
 			const heldGUIDs = "get -H -p -o name,value guid tank/data/child@between tank/data/child@mzb-test-new tank/data@mzb-test-new"
 			source.output[heldGUIDs] = "tank/data/child@between 3\ntank/data/child@mzb-test-new 5\ntank/data@mzb-test-new 4\n"
 			dest.output["get -H -p -o value guid backup/data/child@between"] = "3"
-			dest.output["get -H -p -o value guid backup/data@mzb-test-new"] = "4"
 			dest.output[token] = "backup/data/child token\n"
 			sendErr := &commandError{Program: "ssh", ExitCode: 255, Stderr: expired, Err: errors.New("exit status 255")}
 			source.errors["send -nP -t token"] = sendErr
 			common := &base
 			snaps := []snapshot{base, target}
 			switch tc.name {
+			case "expired-recursive-hourly", "parent-partial", "parent-wrong-guid", "parent-newer", "parent-missing-intermediate", "parent-wrong-intermediate":
+				const hourly = "autosnap_2026-12-13_04:00:07_hourly"
+				sendErr.Stderr = strings.ReplaceAll(expired, "autosnap_hourly", hourly)
+				root := strings.TrimSuffix(dest.output[dstList+cfg.Dest], "backup/data@mzb-test-new 4 0\n")
+				root += "backup/data@" + hourly + " 6 0\n"
+				switch tc.name {
+				case "parent-partial":
+				case "parent-wrong-guid":
+					root += "backup/data@mzb-test-new 9 0\n"
+				default:
+					root += "backup/data@mzb-test-new 4 0\n"
+				}
+				if tc.name == "parent-newer" {
+					root += "backup/data@keep 7 0\n"
+				}
+				if tc.name == "parent-missing-intermediate" || tc.name == "parent-wrong-intermediate" {
+					name := "earlier"
+					if tc.name == "parent-wrong-intermediate" {
+						name = hourly
+					}
+					source.output[srcList+cfg.Source.Dataset] = strings.Replace(source.output[srcList+cfg.Source.Dataset], "tank/data@mzb-test-new", "tank/data@"+name+" 8 0\ntank/data@mzb-test-new", 1)
+				}
+				dest.output[dstList+cfg.Dest] = root
 			case "manual-after-target":
 				delete(source.errors, "send -nP -t token")
 				source.output["send -nP -t token"] = "toname = tank/data/child@manual\n"
@@ -408,7 +432,7 @@ func TestRestartRecursiveReceive(t *testing.T) {
 				want = append(want, "receive -A backup/data/child")
 			}
 			if tc.wantRetry {
-				want = append(want, "destroy backup/data/child@between", "rollback backup/data/child@mzb-test-old", "destroy backup/data@mzb-test-new", "rollback backup/data@mzb-test-old")
+				want = append(want, "destroy backup/data/child@between", "rollback backup/data/child@mzb-test-old")
 			}
 			if !reflect.DeepEqual(changes, want) {
 				t.Fatalf("mutations %q, want %q", changes, want)

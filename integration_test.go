@@ -468,6 +468,7 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	base := assertProtected(t, cfg)
 	realZFS(t, "create", dest+"/archive")
 	realZFS(t, "snapshot", dest+"/archive@keep")
+	realZFS(t, "snapshot", source+"@retained")
 	realZFS(t, "snapshot", source+"/whm@between")
 	payload := make([]byte, 2<<20)
 	if _, err := rand.Read(payload); err != nil {
@@ -476,8 +477,9 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(child, "payload"), payload, 0644); err != nil {
 		t.Fatal(err)
 	}
-	hourly := source + "/whm@autosnap_2026-12-13_04:00:07_hourly"
-	realZFS(t, "snapshot", hourly)
+	const hourly = "@autosnap_2026-12-13_04:00:07_hourly"
+	realZFS(t, "snapshot", "-r", source+hourly)
+	hourlyGUID := realZFS(t, "get", "-H", "-p", "-o", "value", "guid", source+hourly)
 	setFault(t, "receive-fail")
 	if err := execute(ctx, cfg, logger{io.Discard}); err == nil {
 		t.Fatal("interrupted receive succeeded")
@@ -487,12 +489,18 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	if err != nil || resume.Dest != dest+"/whm" {
 		t.Fatalf("expected interrupted child receive, got %q, %v", resume.Dest, err)
 	}
-	realZFS(t, "destroy", hourly)
+	realZFS(t, "destroy", "-r", source+hourly)
 	snaps := matchingSnapshots(t, source, name)
 	if len(snaps) != 2 {
 		t.Fatalf("expected base and pending snapshot, got %v", snaps)
 	}
 	target := snaps[1]
+	if got := realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+"@"+target.Name); got != strconv.FormatUint(target.GUID, 10) {
+		t.Fatalf("parent was not fully received: %s", got)
+	}
+	if got := realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+hourly); got != hourlyGUID {
+		t.Fatal("expected parent hourly snapshot before recovery")
+	}
 	if err := os.WriteFile(commandLog, nil, 0666); err != nil {
 		t.Fatal(err)
 	}
@@ -505,10 +513,16 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 		t.Fatalf("expected incremental retry without SSH reconnect: %v\n%s", err, logs.String())
 	}
 	assertProtected(t, cfg)
+	if got := realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+hourly); got != hourlyGUID {
+		t.Fatal("recovery lost the only remaining copy of the parent hourly snapshot")
+	}
 	realZFS(t, "list", dest+"/archive@keep")
 	realZFS(t, "list", dest+"/whm@between")
 	if strings.Contains(string(commands), "rollback -r ") || !strings.Contains(string(commands), "hold mzb-recovery-") {
 		t.Fatal("recovery must protect source snapshots and avoid recursive rollback")
+	}
+	if strings.Contains(string(commands), "rollback "+dest+"@") || strings.Contains(string(commands), "destroy "+dest+"@") {
+		t.Fatal("recovery must leave the completed parent intact")
 	}
 	for _, path := range []string{source + "/whm@between", source + "@" + target.Name, source + "/whm@" + target.Name} {
 		if strings.Contains(realZFS(t, "holds", "-H", path), "mzb-recovery-") {
