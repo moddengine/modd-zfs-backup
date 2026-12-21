@@ -19,17 +19,22 @@ func rollbackRecoverySnapshots(ctx context.Context, dest ZFSRunner, root string,
 	for path := range received {
 		suffix, name, ok := strings.Cut(path, "@")
 		// zfs destroy interprets commas and percent signs as lists and ranges.
-		if !ok || !datasetPartRE.MatchString(name) || strings.Contains(name, "%") || base.GUIDs[suffix] == 0 {
+		if !ok || !safeRecoveryRemoval(name, base.GUIDs[suffix]) {
 			return fmt.Errorf("invalid recovery snapshot %q", path)
 		}
 		affected.GUIDs[suffix] = base.GUIDs[suffix]
 		byDataset[suffix] = append(byDataset[suffix], path)
 	}
-	current, err := recoverySnapshotRange(ctx, dest, root, base, affected, false)
+	tree, err := readRecoveryTree(ctx, dest, root, base, affected, false)
 	if err != nil {
 		return err
 	}
-	if !maps.Equal(current, received) {
+	for suffix, blocker := range tree.blockers {
+		if affected.GUIDs[suffix] != 0 {
+			return blocker
+		}
+	}
+	if !maps.Equal(tree.stream, received) {
 		return fmt.Errorf("destination snapshots changed during recovery on %s", root)
 	}
 
@@ -50,6 +55,13 @@ func rollbackRecoverySnapshots(ctx context.Context, dest ZFSRunner, root string,
 			}
 		}
 		path := root + suffix + "@" + base.Name
+		guid, err := snapshotGUID(ctx, dest, path)
+		if err != nil {
+			return err
+		}
+		if guid != base.GUIDs[suffix] {
+			return fmt.Errorf("rollback base changed during recovery on %s", path)
+		}
 		l.warn("resume", "rolling back to %s", path)
 		if err := dest.Run(ctx, "rollback", path); err != nil {
 			return err

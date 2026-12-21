@@ -17,31 +17,25 @@ const recoveryHoldBatchSize = 128
 // Keep source copies protected across all retries, until the receiver has
 // the same GUIDs and both sides hold the completed backup.
 type recoveryHolds struct {
+	preserve  map[string]bool // datasets prior attempts already proved complete
+	exclude   []string        // completed new subtrees, passed to zfs send -X
 	snapshots map[string]uint64
 	releases  []func()
 }
 
-func (h *recoveryHolds) pin(ctx context.Context, source ZFSRunner, root string, received map[string]uint64, target *snapshot, l logger) error {
-	needed := maps.Clone(received)
-	for suffix, guid := range target.GUIDs {
-		needed[suffix+"@"+target.Name] = guid
-	}
-	for path, guid := range h.snapshots {
-		if needed[path] == guid {
-			delete(needed, path)
+func (h *recoveryHolds) pin(ctx context.Context, source ZFSRunner, root string, expected map[string]uint64, l logger) error {
+	if h.snapshots != nil {
+		if !maps.Equal(h.snapshots, expected) {
+			return fmt.Errorf("recovery stream changed during retry on %s", root)
 		}
+		return h.verify(ctx, source, root)
 	}
-	if len(needed) == 0 {
-		return nil
-	}
+	needed := maps.Clone(expected)
 	release, err := pinRecoverySnapshots(ctx, source, root, needed, l)
 	if err != nil {
 		return err
 	}
-	if h.snapshots == nil {
-		h.snapshots = make(map[string]uint64)
-	}
-	maps.Copy(h.snapshots, needed)
+	h.snapshots = needed
 	h.releases = append(h.releases, release)
 	return nil
 }
@@ -51,6 +45,7 @@ func (h *recoveryHolds) verify(ctx context.Context, dest ZFSRunner, root string)
 	for path := range h.snapshots {
 		paths = append(paths, root+path)
 	}
+	slices.Sort(paths)
 	for batch := range slices.Chunk(paths, recoveryHoldBatchSize) {
 		if err := verifyRecoveryGUIDs(ctx, dest, root, h.snapshots, batch); err != nil {
 			return fmt.Errorf("verify restored snapshots: %w", err)
@@ -142,7 +137,7 @@ func verifyRecoveryGUIDs(ctx context.Context, runner ZFSRunner, root string, sna
 			return fmt.Errorf("invalid recovery GUID listing %q", line)
 		}
 		guid, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil {
+		if err != nil || guid == 0 || found[fields[0]] != 0 || !slices.Contains(batch, fields[0]) {
 			return fmt.Errorf("invalid recovery GUID listing %q", line)
 		}
 		found[fields[0]] = guid

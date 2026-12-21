@@ -431,7 +431,18 @@ func TestIntegrationPreservesUnrelatedReceive(t *testing.T) {
 	realZFS(t, "snapshot", source+"@"+pending)
 	writeData(t, mount, "manual", strings.Repeat("payload", 1<<17))
 	realZFS(t, "snapshot", source+"@manual")
-	stream, err := exec.Command("/usr/sbin/zfs", "send", "-i", source+"@"+base.Name, source+"@manual").Output()
+	token := interruptManualReceive(t, source+"@"+base.Name, source+"@manual", dest)
+	if err := execute(t.Context(), cfg, logger{io.Discard}); err == nil || !strings.Contains(err.Error(), "outside the incremental retry stream") {
+		t.Fatalf("manual receive was not rejected: %v", err)
+	}
+	if realZFS(t, "get", "-H", "-o", "value", "receive_resume_token", dest) != token {
+		t.Fatal("unrelated receive token was changed")
+	}
+}
+
+func interruptManualReceive(t *testing.T, from, to, dest string) string {
+	t.Helper()
+	stream, err := exec.Command("/usr/sbin/zfs", "send", "-i", from, to).Output()
 	if err != nil || len(stream) <= 65536 {
 		t.Fatalf("cannot build manual stream: size=%d err=%v", len(stream), err)
 	}
@@ -444,18 +455,131 @@ func TestIntegrationPreservesUnrelatedReceive(t *testing.T) {
 	if token == "-" || token == "" {
 		t.Fatal("missing manual resume token")
 	}
-	if err := execute(t.Context(), cfg, logger{io.Discard}); err == nil || !strings.Contains(err.Error(), "outside the incremental retry stream") {
-		t.Fatalf("manual receive was not rejected: %v", err)
+	return token
+}
+
+func receiveTestStream(t *testing.T, dest string, args ...string) {
+	t.Helper()
+	stream, err := exec.Command("/usr/sbin/zfs", append([]string{"send"}, args...)...).Output()
+	if err != nil {
+		t.Fatalf("send %v: %v", args, err)
 	}
-	if realZFS(t, "get", "-H", "-o", "value", "receive_resume_token", dest) != token {
-		t.Fatal("unrelated receive token was changed")
+	recv := exec.Command("/usr/sbin/zfs", "receive", "-u", dest)
+	recv.Stdin = bytes.NewReader(stream)
+	if out, err := recv.CombinedOutput(); err != nil {
+		t.Fatalf("manual receive into %s: %v %s", dest, err, out)
+	}
+}
+
+// A veto on one dataset must leave the entire tree untouched.
+func assertRecoveryRefused(t *testing.T, cfg Config, resume resumeState, reason string) {
+	t.Helper()
+	if err := os.WriteFile(commandLog, nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	err := execute(t.Context(), cfg, logger{io.Discard})
+	if err == nil || !strings.Contains(err.Error(), reason) {
+		t.Errorf("expected refusal containing %q, got %v", reason, err)
+	}
+	commands, err := os.ReadFile(commandLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(commands), "\n") {
+		if strings.HasPrefix(line, "zfs|local|receive ") || strings.HasPrefix(line, "zfs|local|rollback ") || strings.HasPrefix(line, "zfs|local|destroy ") {
+			t.Errorf("unexpected destination mutation: %s", line)
+		}
+	}
+	if current, err := destinationResume(t.Context(), localZFS{}, cfg.Dest, true); err != nil || current != resume {
+		t.Fatalf("rejected recovery changed the saved receive: %v", err)
+	}
+	for _, snap := range matchingSnapshots(t, cfg.Source.Dataset, cfg.Name) {
+		if strings.Contains(realZFS(t, "holds", "-H", "-r", cfg.Source.Dataset+"@"+snap.Name), "mzb-recovery-") {
+			t.Fatal("temporary hold leaked after refusal")
+		}
+	}
+}
+
+func TestIntegrationRecoveryRejectsTokenOnCompletedParent(t *testing.T) {
+	requireIntegration(t)
+	const name = "complete-parent"
+	const earlier = "@autosnap_2026-12-13_03:15:05_hourly"
+	const later = "@autosnap_2026-12-13_04:00:05_hourly"
+	source, dest, mount := resetDatasets(t, name)
+	cfg := integrationConfig(name, source, dest, false, "")
+	cfg.Recursive = true
+	realZFS(t, "set", "recordsize=8K", source)
+	realZFS(t, "create", source+"/child")
+	if err := execute(t.Context(), cfg, logger{io.Discard}); err != nil {
+		t.Fatal(err)
+	}
+	base := assertProtected(t, cfg)
+	pending := "@" + snapshotName(name, time.Now(), []snapshot{base})
+	realZFS(t, "snapshot", source+earlier)
+	realZFS(t, "snapshot", "-r", source+pending)
+	// Finish the parent only. The incomplete child keeps the older base
+	// selected, while a separate stream starts after the parent's target.
+	receiveTestStream(t, dest, "-I", source+"@"+base.Name, source+pending)
+	realZFS(t, "destroy", source+earlier)
+	writeData(t, mount, "manual", strings.Repeat("payload", 1<<17))
+	realZFS(t, "snapshot", source+later)
+	token := interruptManualReceive(t, source+pending, source+later, dest)
+	realZFS(t, "destroy", source+later)
+	before := realZFS(t, "list", "-H", "-r", "-p", "-t", "snapshot", "-o", "name,guid", dest)
+	assertRecoveryRefused(t, cfg, resumeState{Dest: dest, Token: token}, "target")
+	if after := realZFS(t, "list", "-H", "-r", "-p", "-t", "snapshot", "-o", "name,guid", dest); after != before {
+		t.Fatal("recovery changed a snapshot on the completed parent or incomplete child")
+	}
+}
+
+func TestIntegrationPreservesExpiredManualReceive(t *testing.T) {
+	requireIntegration(t)
+	const name = "manual-expired"
+	const earlier = "@autosnap_2026-12-13_03:15:05_hourly"
+	const later = "@autosnap_2026-12-13_04:00:05_hourly"
+	source, dest, mount := resetDatasets(t, name)
+	cfg := integrationConfig(name, source, dest, false, "")
+	cfg.Recursive = true
+	realZFS(t, "set", "recordsize=8K", source)
+	if err := execute(t.Context(), cfg, logger{io.Discard}); err != nil {
+		t.Fatal(err)
+	}
+	base := assertProtected(t, cfg)
+	// The manual stream starts inside the backup range but its target
+	// was created after the pending backup.
+	realZFS(t, "snapshot", source+earlier)
+	receiveTestStream(t, dest, "-i", source+"@"+base.Name, source+earlier)
+	guid := realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+earlier)
+	realZFS(t, "snapshot", source+"@"+snapshotName(name, time.Now(), []snapshot{base}))
+	writeData(t, mount, "manual", strings.Repeat("payload", 1<<17))
+	realZFS(t, "snapshot", source+later)
+	token := interruptManualReceive(t, source+earlier, source+later, dest)
+	realZFS(t, "destroy", source+later)
+	realZFS(t, "destroy", source+earlier)
+	if err := execute(t.Context(), cfg, logger{io.Discard}); err == nil || !strings.Contains(err.Error(), "saved source history") {
+		t.Fatalf("expected rejection of an unrelated expired hourly receive, got %v", err)
+	}
+	if realZFS(t, "get", "-H", "-o", "value", "receive_resume_token", dest) != token ||
+		realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+earlier) != guid {
+		t.Fatal("unrelated receive or its only remaining predecessor was changed")
 	}
 }
 
 func TestIntegrationExpiredRecursiveResume(t *testing.T) {
+	testExpiredRecursiveResume(t, "expired-resume", false, false)
+}
+
+func TestIntegrationExpiredChildIntermediate(t *testing.T) {
+	testExpiredRecursiveResume(t, "expired-child", true, false)
+}
+
+func TestIntegrationPrunedParentIntermediate(t *testing.T) {
+	testExpiredRecursiveResume(t, "pruned-parent", false, true)
+}
+
+func testExpiredRecursiveResume(t *testing.T, name string, expireEarlier, pruneParent bool) {
 	requireIntegration(t)
 	withInterval(t, 0)
-	name := "expired-resume"
 	source, dest, mount := resetDatasets(t, name)
 	child := filepath.Join(mount, "whm")
 	realZFS(t, "create", "-o", "mountpoint="+child, "-o", "recordsize=8K", source+"/whm")
@@ -469,7 +593,17 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	realZFS(t, "create", dest+"/archive")
 	realZFS(t, "snapshot", dest+"/archive@keep")
 	realZFS(t, "snapshot", source+"@retained")
+	if pruneParent {
+		realZFS(t, "snapshot", source+"/whm@pruned")
+	}
 	realZFS(t, "snapshot", source+"/whm@between")
+	var expired []string
+	if expireEarlier {
+		expired = []string{"/whm@autosnap_2026-12-13_02:15:05_hourly", "/whm@autosnap_2026-12-13_03:15:05_hourly"}
+		for _, earlier := range expired {
+			realZFS(t, "snapshot", source+earlier)
+		}
+	}
 	payload := make([]byte, 2<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -477,7 +611,7 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(child, "payload"), payload, 0644); err != nil {
 		t.Fatal(err)
 	}
-	const hourly = "@autosnap_2026-12-13_04:00:07_hourly"
+	const hourly = "@autosnap_2026-12-13_04:00:05_hourly"
 	realZFS(t, "snapshot", "-r", source+hourly)
 	hourlyGUID := realZFS(t, "get", "-H", "-p", "-o", "value", "guid", source+hourly)
 	setFault(t, "receive-fail")
@@ -489,7 +623,22 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	if err != nil || resume.Dest != dest+"/whm" {
 		t.Fatalf("expected interrupted child receive, got %q, %v", resume.Dest, err)
 	}
-	realZFS(t, "destroy", "-r", source+hourly)
+	if pruneParent {
+		// The parent still has its target and every remaining snapshot
+		// can be safely replayed from the source.
+		realZFS(t, "destroy", source+"/whm"+hourly)
+		realZFS(t, "destroy", dest+"@retained")
+		realZFS(t, "destroy", dest+"/whm@pruned")
+	} else {
+		realZFS(t, "destroy", "-r", source+hourly)
+		realZFS(t, "hold", "keep", dest+hourly)
+		t.Cleanup(func() { zfsMayFail("release", "keep", dest+hourly) })
+		realZFS(t, "bookmark", dest+hourly, dest+"#keep")
+	}
+	for _, earlier := range expired {
+		realZFS(t, "list", dest+earlier)
+		realZFS(t, "destroy", source+earlier)
+	}
 	snaps := matchingSnapshots(t, source, name)
 	if len(snaps) != 2 {
 		t.Fatalf("expected base and pending snapshot, got %v", snaps)
@@ -500,6 +649,36 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	}
 	if got := realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+hourly); got != hourlyGUID {
 		t.Fatal("expected parent hourly snapshot before recovery")
+	}
+	if expireEarlier {
+		path := resume.Dest + "@" + base.Name
+		saved := realZFS(t, "get", "-H", "-s", "local", "-o", "value", hourlyHistoryProp, path)
+		if saved == "" || saved == "-" {
+			t.Fatal("missing source history after interrupted incremental receive")
+		}
+		realZFS(t, "set", hourlyHistoryProp+"=stale", path)
+		if err := execute(ctx, cfg, logger{io.Discard}); err == nil || !strings.Contains(err.Error(), "saved source history") {
+			t.Fatalf("expected rejection of unverified hourlies: %v", err)
+		}
+		if current, err := destinationResume(ctx, localZFS{}, dest, true); err != nil || current != resume {
+			t.Fatalf("unverified retry changed the saved receive: %v", err)
+		}
+		for _, earlier := range expired {
+			realZFS(t, "list", dest+earlier)
+		}
+		realZFS(t, "set", hourlyHistoryProp+"="+saved, path)
+		// Change only the child target GUID. Keep the original under a
+		// temporary name so we can prove the unchanged retry still works.
+		original := source + "/whm@" + target.Name
+		aside := source + "/whm@original"
+		realZFS(t, "rename", original, aside)
+		realZFS(t, "snapshot", original)
+		assertRecoveryRefused(t, cfg, resume, "saved source history")
+		for _, earlier := range expired {
+			realZFS(t, "list", dest+earlier)
+		}
+		realZFS(t, "destroy", original)
+		realZFS(t, "rename", aside, original)
 	}
 	if err := os.WriteFile(commandLog, nil, 0666); err != nil {
 		t.Fatal(err)
@@ -518,11 +697,39 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	}
 	realZFS(t, "list", dest+"/archive@keep")
 	realZFS(t, "list", dest+"/whm@between")
+	for _, earlier := range expired {
+		if exists, err := datasetExists(ctx, localZFS{}, dest+earlier); err != nil || exists {
+			t.Fatalf("expired snapshot %s still present or lookup failed: %v", earlier, err)
+		}
+		if !strings.Contains(logs.String(), "will discard expired hourly snapshot "+dest+earlier) {
+			t.Fatalf("missing discard warning for %s", earlier)
+		}
+	}
 	if strings.Contains(string(commands), "rollback -r ") || !strings.Contains(string(commands), "hold mzb-recovery-") {
 		t.Fatal("recovery must protect source snapshots and avoid recursive rollback")
 	}
-	if strings.Contains(string(commands), "rollback "+dest+"@") || strings.Contains(string(commands), "destroy "+dest+"@") {
-		t.Fatal("recovery must leave the completed parent intact")
+	if pruneParent {
+		protected := false
+		for _, command := range strings.Split(string(commands), "\n") {
+			if strings.Contains(command, "hold mzb-recovery-") && strings.Contains(command, source+"/whm@pruned") {
+				protected = true
+			}
+		}
+		if !protected || realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+"/whm@pruned") != realZFS(t, "get", "-H", "-p", "-o", "value", "guid", source+"/whm@pruned") {
+			t.Fatal("missing child intermediate was not protected and restored")
+		}
+		if !strings.Contains(string(commands), "rollback "+dest+"@"+base.Name) ||
+			realZFS(t, "get", "-H", "-p", "-o", "value", "guid", dest+"@retained") != realZFS(t, "get", "-H", "-p", "-o", "value", "guid", source+"@retained") {
+			t.Fatal("missing parent intermediate was not restored")
+		}
+	} else {
+		if strings.Contains(string(commands), "rollback "+dest+"@") || strings.Contains(string(commands), "destroy "+dest+"@") {
+			t.Fatal("recovery must leave the completed parent intact")
+		}
+		realZFS(t, "list", "-t", "bookmark", dest+"#keep")
+		if !strings.Contains(realZFS(t, "holds", "-H", dest+hourly), "keep") {
+			t.Fatal("recovery lost the hold on the completed parent")
+		}
 	}
 	for _, path := range []string{source + "/whm@between", source + "@" + target.Name, source + "/whm@" + target.Name} {
 		if strings.Contains(realZFS(t, "holds", "-H", path), "mzb-recovery-") {
@@ -532,6 +739,66 @@ func TestIntegrationExpiredRecursiveResume(t *testing.T) {
 	if err := verifyReceivedSnapshot(ctx, localZFS{}, localZFS{}, cfg, target); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestIntegrationRecoveryPreservesCompletedNewChild(t *testing.T) {
+	requireIntegration(t)
+	withInterval(t, 0)
+	const name = "complete-new-child"
+	const hourly = "@autosnap_2026-12-13_03:15:05_hourly"
+	source, dest, _ := resetDatasets(t, name)
+	cfg := integrationConfig(name, source, dest, true, "")
+	cfg.Recursive = true
+	ctx := t.Context()
+	if err := execute(ctx, cfg, logger{io.Discard}); err != nil {
+		t.Fatal(err)
+	}
+	base := assertProtected(t, cfg)
+	pending := "@" + snapshotName(name, time.Now(), []snapshot{base})
+	child, replica := source+"/new", dest+"/new"
+	realZFS(t, "create", child)
+	realZFS(t, "snapshot", child+hourly)
+	realZFS(t, "snapshot", "-r", source+pending)
+	receiveTestStream(t, replica, child+hourly)
+	receiveTestStream(t, replica, "-i", child+hourly, child+pending)
+	realZFS(t, "destroy", child+hourly)
+	realZFS(t, "create", replica+"/archive")
+	realZFS(t, "snapshot", replica+"/archive@keep")
+	list := func() string {
+		return realZFS(t, "list", "-H", "-r", "-p", "-t", "snapshot", "-o", "name,guid", replica)
+	}
+	before := list()
+	// Model an SSH disconnect between streams, with no token to abort.
+	snaps := matchingSnapshots(t, source, name)
+	if len(snaps) != 2 {
+		t.Fatalf("expected base and pending backup, got %d snapshots", len(snaps))
+	}
+	var protection recoveryHolds
+	defer protection.release()
+	if err := resetRecursiveReceive(ctx, localZFS{}, localZFS{}, cfg, &base, snaps[1], &protection, logger{io.Discard}); err != nil {
+		t.Fatal(err)
+	}
+	if list() != before {
+		t.Fatal("SSH retry changed the completed child")
+	}
+	if len(protection.exclude) != 1 || protection.exclude[0] != child {
+		t.Fatalf("expected the SSH retry to skip %s, got %v", child, protection.exclude)
+	}
+	if err := execute(ctx, cfg, logger{io.Discard}); err != nil {
+		t.Fatalf("non-forced retry with completed new child failed: %v", err)
+	}
+	if err := protection.verify(ctx, localZFS{}, dest); err != nil {
+		t.Fatal(err)
+	}
+	protection.release()
+	if list() != before {
+		t.Fatal("replay changed the completed child or its unrelated descendant")
+	}
+	commands, err := os.ReadFile(commandLog)
+	if err != nil || !strings.Contains(string(commands), "send -R -X "+child+" -I ") {
+		t.Fatalf("missing selective resend for %s: %v", child, err)
+	}
+	assertProtected(t, cfg)
 }
 
 func TestIntegrationRecursiveRemoteDisconnectRetries(t *testing.T) {

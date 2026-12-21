@@ -155,3 +155,22 @@ func TestPinRecoverySnapshotsRejectsUnsafePaths(t *testing.T) {
 		}
 	}
 }
+
+func checkRecoveryReleases(t *testing.T, calls []string) {
+	t.Helper()
+	var held []string
+	for _, call := range calls {
+		if paths, ok := strings.CutPrefix(call, "hold mzb-recovery-"); ok {
+			held = append(held, paths)
+		}
+		if paths, ok := strings.CutPrefix(call, "release "); ok {
+			if len(held) == 0 || paths != "mzb-recovery-"+held[0] {
+				t.Fatalf("released an unrelated hold: %s", call)
+			}
+			held = held[1:]
+		}
+	}
+	if len(held) > 0 {
+		t.Fatal("temporary recovery holds leaked")
+	}
+}

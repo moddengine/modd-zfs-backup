@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -309,136 +310,321 @@ func TestResumeTokenSafety(t *testing.T) {
 	}
 }
 
-func TestRestartRecursiveReceive(t *testing.T) {
-	cfg := Config{Name: "test", Source: Source{Dataset: "tank/data"}, Dest: "backup/data", Recursive: true}
-	base := snapshot{Name: "mzb-test-old", GUID: 1, GUIDs: map[string]uint64{"": 1, "/child": 2}}
-	target := snapshot{Name: "mzb-test-new", GUID: 4, GUIDs: map[string]uint64{"": 4, "/child": 5}}
-	resume := resumeState{Token: "token", Dest: "backup/data/child"}
-	const srcList = "list -H -p -t snapshot -o name,guid,userrefs -s createtxg -r "
-	const dstList = "list -H -p -t snapshot,bookmark -o name,guid,userrefs -s createtxg -r "
-	const token = "get -H -o name,value -r receive_resume_token backup/data"
-	const expired = "cannot resume send: 'tank/data/child@autosnap_hourly' used in the initial send no longer exists"
-	for _, tc := range []struct {
-		name      string
-		wantRetry bool
-	}{
-		{"expired", true}, {"expired-recursive-hourly", true}, {"live-child", true}, {"missing-source-hold", false},
-		{"missing-child-hold", false}, {"unrelated-snapshot", false}, {"held-intermediate", false},
-		{"changed-token", false}, {"ssh-failure", false}, {"wrong-dataset", false},
-		{"no-base", false}, {"no-new-target", false}, {"abort-failed", false},
-		{"bookmark", false}, {"wrong-guid", false}, {"wrong-backup", false}, {"skip-intermediate", false},
-		{"manual-after-target", false}, {"pruned-before-hold", false},
-		{"parent-partial", false}, {"parent-wrong-guid", false}, {"parent-newer", false},
-		{"parent-missing-intermediate", false}, {"parent-wrong-intermediate", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := cfg
-			runner := func(root, list string) *fakeRunner {
-				return &fakeRunner{output: map[string]string{
-					"holds -H -r " + root + "@mzb-test-old": root + "@mzb-test-old\tmzb-test\n" + root + "/child@mzb-test-old\tmzb-test\n",
-					list + root:                             root + "@mzb-test-old 1 1\n" + root + "/child@mzb-test-old 2 1\n" + root + "/child@between 3 0\n" + root + "@mzb-test-new 4 0\n",
-				}, errors: map[string]error{}}
-			}
-			source, dest := runner(cfg.Source.Dataset, srcList), runner(cfg.Dest, dstList)
-			source.output[srcList+cfg.Source.Dataset] += "tank/data/child@mzb-test-new 5 0\n"
-			const heldGUIDs = "get -H -p -o name,value guid tank/data/child@between tank/data/child@mzb-test-new tank/data@mzb-test-new"
-			source.output[heldGUIDs] = "tank/data/child@between 3\ntank/data/child@mzb-test-new 5\ntank/data@mzb-test-new 4\n"
-			dest.output["get -H -p -o value guid backup/data/child@between"] = "3"
-			dest.output[token] = "backup/data/child token\n"
-			sendErr := &commandError{Program: "ssh", ExitCode: 255, Stderr: expired, Err: errors.New("exit status 255")}
-			source.errors["send -nP -t token"] = sendErr
-			common := &base
-			snaps := []snapshot{base, target}
-			switch tc.name {
-			case "expired-recursive-hourly", "parent-partial", "parent-wrong-guid", "parent-newer", "parent-missing-intermediate", "parent-wrong-intermediate":
-				const hourly = "autosnap_2026-12-13_04:00:07_hourly"
-				sendErr.Stderr = strings.ReplaceAll(expired, "autosnap_hourly", hourly)
-				root := strings.TrimSuffix(dest.output[dstList+cfg.Dest], "backup/data@mzb-test-new 4 0\n")
-				root += "backup/data@" + hourly + " 6 0\n"
-				switch tc.name {
-				case "parent-partial":
-				case "parent-wrong-guid":
-					root += "backup/data@mzb-test-new 9 0\n"
-				default:
-					root += "backup/data@mzb-test-new 4 0\n"
-				}
-				if tc.name == "parent-newer" {
-					root += "backup/data@keep 7 0\n"
-				}
-				if tc.name == "parent-missing-intermediate" || tc.name == "parent-wrong-intermediate" {
-					name := "earlier"
-					if tc.name == "parent-wrong-intermediate" {
-						name = hourly
-					}
-					source.output[srcList+cfg.Source.Dataset] = strings.Replace(source.output[srcList+cfg.Source.Dataset], "tank/data@mzb-test-new", "tank/data@"+name+" 8 0\ntank/data@mzb-test-new", 1)
-				}
-				dest.output[dstList+cfg.Dest] = root
-			case "manual-after-target":
-				delete(source.errors, "send -nP -t token")
-				source.output["send -nP -t token"] = "toname = tank/data/child@manual\n"
-				source.output[srcList+cfg.Source.Dataset] += "tank/data/child@manual 6 0\n"
-			case "pruned-before-hold":
-				source.errors[heldGUIDs] = errors.New("snapshot has disappeared")
-			case "live-child":
-				delete(source.errors, "send -nP -t token")
-				source.output["send -nP -t token"] = "toname = tank/data/child@mzb-test-new\nsize = 10\n"
-			case "missing-source-hold":
-				delete(source.output, "holds -H -r tank/data@mzb-test-old")
-			case "missing-child-hold":
-				dest.output["holds -H -r backup/data@mzb-test-old"] = "backup/data@mzb-test-old mzb-test\n"
-			case "unrelated-snapshot":
-				dest.output[dstList+cfg.Dest] += "backup/data/child@keep 8 0\n"
-			case "bookmark":
-				dest.output[dstList+cfg.Dest] += "backup/data/child#keep 8 -\n"
-			case "wrong-guid":
-				dest.output[dstList+cfg.Dest] = strings.ReplaceAll(dest.output[dstList+cfg.Dest], "between 3 0", "between 8 0")
-			case "wrong-backup":
-				sendErr.Stderr = strings.ReplaceAll(expired, "autosnap_hourly", "mzb-other-new")
-			case "skip-intermediate":
-				cfg.SkipIntermediate = true
-			case "held-intermediate":
-				dest.output[dstList+cfg.Dest] = strings.ReplaceAll(dest.output[dstList+cfg.Dest], "between 3 0", "between 3 1")
-			case "changed-token":
-				dest.output[token] = "backup/data/child different\n"
-			case "ssh-failure":
-				sendErr.Stderr = "connection reset"
-			case "wrong-dataset":
-				sendErr.Stderr = strings.ReplaceAll(expired, "/child@", "/other@")
-			case "no-base":
-				common = nil
-			case "no-new-target":
-				snaps = snaps[:1]
-			case "abort-failed":
-				dest.errors["receive -A backup/data/child"] = errors.New("abort failed")
-			}
-			var protection recoveryHolds
-			defer protection.release()
-			got, total, mode, err := prepareResume(context.Background(), source, dest, cfg, snaps, common, resume, &protection, logger{io.Discard})
-			if tc.wantRetry {
-				if err != nil || mode != modeRetry || got == nil || got.GUID != target.GUID || total != 0 {
-					t.Fatalf("target=%v mode=%s total=%d err=%v", got, mode, total, err)
-				}
-			} else if err == nil {
-				t.Fatal("unsafe restart accepted")
-			}
-			var changes []string
-			for _, call := range dest.calls {
-				if strings.HasPrefix(call, "receive ") || strings.HasPrefix(call, "rollback ") || strings.HasPrefix(call, "destroy ") {
-					changes = append(changes, call)
-				}
-			}
-			var want []string
-			if tc.wantRetry || tc.name == "abort-failed" {
-				want = append(want, "receive -A backup/data/child")
-			}
-			if tc.wantRetry {
-				want = append(want, "destroy backup/data/child@between", "rollback backup/data/child@mzb-test-old")
-			}
-			if !reflect.DeepEqual(changes, want) {
-				t.Fatalf("mutations %q, want %q", changes, want)
-			}
-		})
+func stubZstream(t *testing.T, decoded string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("DECODED", decoded)
+	if err := os.WriteFile(filepath.Join(dir, "zstream"), []byte("#!/bin/sh\nprintf '%s' \"$DECODED\"\n"), 0700); err != nil {
+		t.Fatal(err)
 	}
+}
+
+func TestRestartRecursiveReceive(t *testing.T) {
+	const (
+		srcList   = "list -H -p -t snapshot -o name,guid,userrefs -s createtxg -r tank/data"
+		dstList   = "list -H -p -t snapshot,bookmark -o name,guid,userrefs -s createtxg -r backup/data"
+		token     = "get -H -o name,value -r receive_resume_token backup/data"
+		send      = "send -nP -t token"
+		heldGUIDs = "get -H -p -o name,value guid tank/data/child@between tank/data/child@mzb-test-new tank/data@mzb-test-new"
+		expired   = "cannot resume send: 'tank/data/child@autosnap_hourly' used in the initial send no longer exists"
+		abort     = "receive -A backup/data/child"
+		destroy   = "destroy backup/data/child@between"
+		rollback  = "rollback backup/data/child@mzb-test-old"
+	)
+	retryCommands := []string{abort, destroy, rollback}
+	base := snapshot{Name: "mzb-test-old", GUID: 1, GUIDs: map[string]uint64{"": 1, "/child": 2}, When: time.Unix(100, 0)}
+	target := snapshot{Name: "mzb-test-new", GUID: 4, GUIDs: map[string]uint64{"": 4, "/child": 5}, When: time.Unix(200, 0)}
+	resume := resumeState{Token: "token", Dest: "backup/data/child"}
+
+	type fixture struct {
+		cfg          Config
+		source, dest *fakeRunner
+		sendErr      *commandError
+		common       *snapshot
+		snaps        []snapshot
+		decoded      string
+		resume       resumeState
+	}
+	const historyKey = "get -H -s local -o value " + hourlyHistoryProp + " backup/data/child@mzb-test-old"
+	const previous = "tank/data/child@mzb-test-old 2 100\ntank/data/child@between 3 125\n"
+	const datasetList = "list -H -o name -r backup/data"
+	saveHistory := func(f *fixture, name, listing string, from uint64) {
+		token := hourlyReceive{"tank/data/child@" + name, from, 7}
+		id, err := newTransferIdentity(f.cfg, &base, &target, resume, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.dest.output[historyKey], err = testHourlyHistory(listing, "tank/data/child", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.decoded = fmt.Sprintf("fromguid: %d\ntoguid: 7\ntoname: '%s'\n", from, token.toName)
+	}
+	newFixture := func() *fixture {
+		runner := func(root, list string) *fakeRunner {
+			return &fakeRunner{output: map[string]string{
+				"holds -H -r " + root + "@mzb-test-old": root + "@mzb-test-old\tmzb-test\n" + root + "/child@mzb-test-old\tmzb-test\n",
+				list:                                    root + "@mzb-test-old 1 1\n" + root + "/child@mzb-test-old 2 1\n" + root + "/child@between 3 0\n" + root + "@mzb-test-new 4 0\n",
+			}, errors: map[string]error{}}
+		}
+		cfg := Config{Name: "test", Source: Source{Dataset: "tank/data"}, Dest: "backup/data", Recursive: true}
+		source, dest := runner(cfg.Source.Dataset, srcList), runner(cfg.Dest, dstList)
+		source.output[srcList] += "tank/data/child@mzb-test-new 5 0\n"
+		source.output[heldGUIDs] = "tank/data/child@between 3\ntank/data/child@mzb-test-new 5\ntank/data@mzb-test-new 4\n"
+		dest.output["get -H -p -o value guid backup/data/child@between"] = "3"
+		dest.output["get -H -p -o value guid backup/data/child@mzb-test-old"] = "2"
+		dest.output["get -H -p -o value guid backup/data@mzb-test-old"] = "1"
+		dest.output[token] = "backup/data/child token\n"
+		sendErr := &commandError{Program: "ssh", ExitCode: 255, Stderr: expired, Err: errors.New("exit status 255")}
+		source.errors[send] = sendErr
+		dest.output[datasetList] = "backup/data\nbackup/data/child\n"
+		f := &fixture{cfg: cfg, resume: resume, source: source, dest: dest, sendErr: sendErr, common: &base, snaps: []snapshot{base, target}}
+		saveHistory(f, "autosnap_hourly", previous, 3)
+		return f
+	}
+
+	type testCase struct {
+		name         string
+		setup        func(*fixture)
+		wantRetry    bool
+		wantCommands []string
+	}
+	run := func(makeFixture func() *fixture, cases []testCase) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				f := makeFixture()
+				if tc.setup != nil {
+					tc.setup(f)
+				}
+				if f.decoded != "" {
+					stubZstream(t, f.decoded)
+				}
+				var protection recoveryHolds
+				defer func() { protection.release(); checkRecoveryReleases(t, f.source.calls) }()
+				got, total, mode, err := prepareResume(context.Background(), f.source, f.dest, f.cfg, f.snaps, f.common, f.resume, &protection, logger{io.Discard})
+				if tc.wantRetry {
+					if err != nil || mode != modeRetry || got == nil || got.GUID != target.GUID || total != 0 {
+						t.Fatalf("target=%v mode=%s total=%d err=%v", got, mode, total, err)
+					}
+				} else if err == nil {
+					t.Error("unsafe restart accepted")
+				}
+				var changes []string
+				for _, call := range f.dest.calls {
+					if strings.HasPrefix(call, "receive ") || strings.HasPrefix(call, "rollback ") || strings.HasPrefix(call, "destroy ") {
+						changes = append(changes, call)
+					}
+				}
+				if !reflect.DeepEqual(changes, tc.wantCommands) {
+					t.Fatalf("mutations %q, want %q", changes, tc.wantCommands)
+				}
+			})
+		}
+	}
+
+	run(newFixture, []testCase{
+		{name: "expired", wantRetry: true, wantCommands: retryCommands},
+		{name: "expired-no-history", setup: func(f *fixture) { delete(f.dest.output, historyKey) }},
+		{name: "expired-legacy-history", setup: func(f *fixture) {
+			f.dest.output[historyKey] = "dbe48135729d6d913e77f33e3bfafc1a1192f14235bd01c95c6ce3a4cedcaa60"
+		}},
+		{name: "expired-different-host", setup: func(f *fixture) { f.cfg.Source.Remote = true; f.cfg.Source.SSHHost = "other" }},
+		{name: "late-hold", setup: func(f *fixture) {
+			f.dest.outputValues = map[string][]string{dstList: {f.dest.output[dstList], strings.Replace(f.dest.output[dstList], "between 3 0", "between 3 1", 1)}}
+		}},
+		{name: "late-bookmark", setup: func(f *fixture) {
+			f.dest.outputValues = map[string][]string{dstList: {f.dest.output[dstList], f.dest.output[dstList] + "backup/data/child#keep 6 -\n"}}
+		}},
+		{name: "live-child", wantRetry: true, wantCommands: retryCommands, setup: func(f *fixture) {
+			delete(f.source.errors, send)
+			delete(f.dest.output, historyKey)
+			f.decoded = "fromguid = 3\ntoguid = 5\ntoname = tank/data/child@mzb-test-new\n"
+			f.source.output[send] = "toname = tank/data/child@mzb-test-new\nsize = 10\n"
+		}},
+		{
+			name: "restore-pruned-parent-intermediate", wantRetry: true,
+			wantCommands: []string{abort, destroy, rollback, "destroy backup/data@mzb-test-new", "rollback backup/data@mzb-test-old"},
+			setup: func(f *fixture) {
+				f.source.output[srcList] = strings.Replace(f.source.output[srcList], "tank/data@mzb-test-new", "tank/data@earlier 8 0\ntank/data@mzb-test-new", 1)
+				// Require the missing snapshot to be held and checked before rollback.
+				withEarlier := strings.Replace(heldGUIDs, "tank/data@mzb-test-new", "tank/data@earlier tank/data@mzb-test-new", 1)
+				f.source.output[withEarlier] = f.source.output[heldGUIDs] + "tank/data@earlier 8\n"
+				delete(f.source.output, heldGUIDs)
+				f.dest.output["get -H -p -o value guid backup/data@mzb-test-new"] = "4"
+			},
+		},
+		{name: "manual-after-target", setup: func(f *fixture) {
+			delete(f.source.errors, send)
+			f.source.output[send] = "toname = tank/data/child@manual\n"
+			f.source.output[srcList] += "tank/data/child@manual 6 0\n"
+		}},
+		{name: "pruned-before-hold", setup: func(f *fixture) {
+			f.source.errors[heldGUIDs] = errors.New("snapshot has disappeared")
+		}},
+		{name: "missing-source-hold", setup: func(f *fixture) {
+			delete(f.source.output, "holds -H -r tank/data@mzb-test-old")
+		}},
+		{name: "missing-child-hold", setup: func(f *fixture) {
+			f.dest.output["holds -H -r backup/data@mzb-test-old"] = "backup/data@mzb-test-old mzb-test\n"
+		}},
+		{name: "unrelated-snapshot", setup: func(f *fixture) {
+			f.dest.output[dstList] += "backup/data/child@keep 8 0\n"
+		}},
+		{name: "bookmark", setup: func(f *fixture) {
+			f.dest.output[dstList] += "backup/data/child#keep 8 -\n"
+		}},
+		{name: "wrong-guid", setup: func(f *fixture) {
+			f.dest.output[dstList] = strings.ReplaceAll(f.dest.output[dstList], "between 3 0", "between 8 0")
+		}},
+		{name: "wrong-backup", setup: func(f *fixture) {
+			f.sendErr.Stderr = strings.ReplaceAll(expired, "autosnap_hourly", "mzb-other-new")
+		}},
+		{name: "skip-intermediate", setup: func(f *fixture) { f.cfg.SkipIntermediate = true }},
+		{name: "held-intermediate", setup: func(f *fixture) {
+			f.dest.output[dstList] = strings.ReplaceAll(f.dest.output[dstList], "between 3 0", "between 3 1")
+		}},
+		{name: "changed-token", setup: func(f *fixture) {
+			f.dest.output[token] = "backup/data/child different\n"
+		}},
+		{name: "ssh-failure", setup: func(f *fixture) { f.sendErr.Stderr = "connection reset" }},
+		{name: "wrong-dataset", setup: func(f *fixture) {
+			f.sendErr.Stderr = strings.ReplaceAll(expired, "/child@", "/other@")
+		}},
+		{name: "no-base", setup: func(f *fixture) { f.common = nil }},
+		{name: "no-new-target", setup: func(f *fixture) { f.snaps = f.snaps[:1] }},
+		{name: "abort-failed", wantCommands: []string{abort}, setup: func(f *fixture) {
+			f.dest.errors[abort] = errors.New("abort failed")
+		}},
+	})
+
+	const early = "/child@autosnap_2026-12-13_03:15:05_hourly"
+	const late = "/child@autosnap_2026-12-13_04:00:05_hourly"
+	const listChild = "list -H -p -t snapshot -o name,guid,creation -s createtxg -d 1 backup/data/child"
+	const exists = "list -H -o name tank/data" + early
+	const childHistory = "tank/data/child@mzb-test-old 2 100\ntank/data/child@between 3 125\ntank/data" + early + " 6 150\n"
+	childHourly := func() *fixture {
+		f := newFixture()
+		f.sendErr.Stderr = "cannot resume send: 'tank/data" + late + "' used in the initial send no longer exists"
+		f.dest.output[dstList] += "backup/data" + early + " 6 0\n"
+		f.dest.output["get -H -p -o value guid backup/data"+early] = "6"
+		f.dest.output[listChild] = strings.ReplaceAll(childHistory, "tank/data", "backup/data")
+		saveHistory(f, strings.TrimPrefix(late, "/child@"), childHistory, 6)
+		f.source.errors[exists] = &commandError{ExitCode: 1, Stderr: "dataset does not exist"}
+		return f
+	}
+	run(childHourly, []testCase{
+		{name: "expired-child-target-replaced", setup: func(f *fixture) {
+			f.snaps[1].GUIDs = map[string]uint64{"": 4, "/child": 99}
+			for _, command := range []string{srcList, heldGUIDs} {
+				f.source.output[command] = strings.Replace(f.source.output[command], "/child@mzb-test-new 5", "/child@mzb-test-new 99", 1)
+			}
+		}},
+		{name: "expired-child-hourly", wantRetry: true, wantCommands: []string{abort, "destroy backup/data" + early, destroy, rollback}},
+		{name: "hourly-wrong-base", setup: func(f *fixture) {
+			f.decoded = strings.Replace(f.decoded, "fromguid: 6", "fromguid: 3", 1)
+		}},
+		{name: "hourly-changed-token", setup: func(f *fixture) {
+			f.decoded = strings.Replace(f.decoded, "/child@", "/other@", 1)
+		}},
+		{name: "hourly-still-on-source", setup: func(f *fixture) { delete(f.source.errors, exists) }},
+		{name: "hourly-late-creation", setup: func(f *fixture) {
+			f.dest.output[listChild] = strings.Replace(f.dest.output[listChild], " 6 150", " 6 250", 1)
+		}},
+		{name: "hourly-recreated", setup: func(f *fixture) {
+			f.dest.output[listChild] = strings.Replace(f.dest.output[listChild], " 6 150", " 9 150", 1)
+		}},
+		{name: "hourly-skip", setup: func(f *fixture) { f.cfg.SkipIntermediate = true }},
+		{name: "hourly-held", setup: func(f *fixture) {
+			f.dest.output[dstList] = strings.Replace(f.dest.output[dstList], " 6 0", " 6 1", 1)
+		}},
+		{name: "hourly-wrong-guid", setup: func(f *fixture) {
+			f.source.output[srcList] = strings.Replace(f.source.output[srcList], "tank/data/child@mzb-test-new", "tank/data"+early+" 9 0\ntank/data/child@mzb-test-new", 1)
+		}},
+	})
+
+	const hourly = "autosnap_2026-12-13_04:00:07_hourly"
+	const parentHourlyRow = "backup/data@" + hourly + " 6 0\n"
+	const parentTarget = "backup/data@mzb-test-new 4 0\n"
+	parentHourly := func() *fixture {
+		f := newFixture()
+		saveHistory(f, hourly, previous, 3)
+		f.sendErr.Stderr = strings.ReplaceAll(expired, "autosnap_hourly", hourly)
+		f.dest.output[dstList] = strings.TrimSuffix(f.dest.output[dstList], parentTarget) + parentHourlyRow + parentTarget
+		return f
+	}
+	sourceIntermediate := func(name string) func(*fixture) {
+		return func(f *fixture) {
+			f.source.output[srcList] = strings.Replace(f.source.output[srcList], "tank/data@mzb-test-new", "tank/data@"+name+" 8 0\ntank/data@mzb-test-new", 1)
+		}
+	}
+
+	manualReceive := func(suffix string, held, gap bool) func(*fixture) {
+		return func(f *fixture) {
+			dataset := f.cfg.Dest + suffix
+			if suffix != "" {
+				f.snaps[0].GUIDs = map[string]uint64{"": 1, "/child": 2, suffix: 9}
+				f.common = &f.snaps[0]
+				f.snaps[1].GUIDs = map[string]uint64{"": 4, "/child": 5, suffix: 10}
+				for root, runner := range map[string]*fakeRunner{"tank/data": f.source, "backup/data": f.dest} {
+					runner.output["holds -H -r "+root+"@mzb-test-old"] += root + suffix + "@mzb-test-old mzb-test\n"
+				}
+				f.source.output[srcList] += "tank/data" + suffix + "@mzb-test-old 9 1\ntank/data" + suffix + "@mzb-test-new 10 0\n"
+				f.dest.output[dstList] += dataset + "@mzb-test-old 9 1\n" + dataset + "@" + hourly + " 11 0\n" + dataset + "@mzb-test-new 10 0\n"
+				f.source.output[strings.Replace(heldGUIDs, " tank/data@", " tank/data"+suffix+"@mzb-test-new tank/data@", 1)] = f.source.output[heldGUIDs] + "tank/data" + suffix + "@mzb-test-new 10\n"
+			}
+			if held {
+				f.dest.output[dstList] = strings.Replace(f.dest.output[dstList], parentTarget, "backup/data@mzb-test-new 4 1\n", 1)
+			}
+			if gap {
+				sourceIntermediate("earlier")(f)
+				f.dest.output[dstList] = strings.Replace(f.dest.output[dstList], parentHourlyRow, "", 1)
+				f.source.output[strings.Replace(heldGUIDs, " tank/data@", " tank/data@earlier tank/data@", 1)] = f.source.output[heldGUIDs] + "tank/data@earlier 8\n"
+				f.dest.output["get -H -p -o value guid backup/data@mzb-test-new"] = "4"
+			}
+			if suffix != "" {
+				f.dest.output[datasetList] += dataset + "\n"
+			}
+			from := "4"
+			if suffix != "" {
+				from = "10"
+			}
+			f.decoded = "fromguid = " + from + "\ntoguid = 12\ntoname = tank/data" + suffix + "@manual\n"
+			f.resume.Dest = dataset
+			f.dest.output[token] = dataset + " token\n"
+			f.sendErr.Stderr = strings.Replace(expired, "/child@autosnap_hourly", suffix+"@manual", 1)
+		}
+	}
+	run(parentHourly, []testCase{
+		{name: "manual-finished-parent", setup: manualReceive("", false, false)},
+		{name: "manual-finished-sibling", setup: manualReceive("/sibling", false, false)},
+		{name: "manual-held-target", setup: manualReceive("", true, false)},
+		{name: "manual-missing-intermediate", setup: manualReceive("", false, true)},
+	})
+	run(parentHourly, []testCase{
+		{name: "expired-recursive-hourly", wantRetry: true, wantCommands: retryCommands},
+		{name: "completed-parent-held-hourly", wantRetry: true, wantCommands: retryCommands, setup: func(f *fixture) {
+			f.dest.output[dstList] = strings.Replace(f.dest.output[dstList], hourly+" 6 0", hourly+" 6 1", 1)
+		}},
+		{name: "completed-parent-held-target", wantRetry: true, wantCommands: retryCommands, setup: func(f *fixture) {
+			f.dest.output[dstList] = strings.Replace(f.dest.output[dstList], parentTarget, "backup/data@mzb-test-new 4 1\n", 1)
+		}},
+		{name: "completed-parent-bookmark", wantRetry: true, wantCommands: retryCommands, setup: func(f *fixture) {
+			f.dest.output[dstList] += "backup/data#keep 4 -\n"
+		}},
+		{name: "incomplete-parent-bookmark-only", setup: func(f *fixture) {
+			f.dest.output[dstList] = strings.TrimSuffix(f.dest.output[dstList], parentHourlyRow+parentTarget) + "backup/data#keep 6 -\n"
+		}},
+		{name: "parent-partial", setup: func(f *fixture) {
+			f.dest.output[dstList] = strings.TrimSuffix(f.dest.output[dstList], parentTarget)
+		}},
+		{name: "parent-wrong-guid", setup: func(f *fixture) {
+			f.dest.output[dstList] = strings.Replace(f.dest.output[dstList], parentTarget, "backup/data@mzb-test-new 9 0\n", 1)
+		}},
+		{name: "parent-newer", setup: func(f *fixture) { f.dest.output[dstList] += "backup/data@keep 7 0\n" }},
+		{name: "parent-missing-intermediate", setup: sourceIntermediate("earlier")},
+		{name: "parent-wrong-intermediate", setup: sourceIntermediate(hourly)},
+	})
 }
 
 func TestDestinationResumeFindsChild(t *testing.T) {
@@ -500,30 +686,52 @@ func TestCommonRecursiveSnapshotRequiresEverySourceDataset(t *testing.T) {
 }
 
 func TestResetRecursiveReceivePreservesDestinationOnlyDatasets(t *testing.T) {
-	cfg := Config{Name: "test", Source: Source{Dataset: "tank/data"}, Dest: "backup/data", Recursive: true}
-	base := snapshot{Name: "mzb-test-old", GUID: 1, GUIDs: map[string]uint64{"": 1}}
-	target := snapshot{Name: "mzb-test-new", GUID: 2}
-	source := &fakeRunner{output: map[string]string{
-		"list -H -p -t snapshot -o name,guid -r tank/data":                               "tank/data@mzb-test-new 2\ntank/data/new@mzb-test-new 3\n",
-		"holds -H -r tank/data@mzb-test-old":                                             "tank/data@mzb-test-old mzb-test\n",
-		"list -H -p -t snapshot -o name,guid,userrefs -s createtxg -r tank/data":         "tank/data@mzb-test-old 1 1\ntank/data@mzb-test-new 2 0\n",
-		"get -H -p -o name,value guid tank/data/new@mzb-test-new tank/data@mzb-test-new": "tank/data/new@mzb-test-new 3\ntank/data@mzb-test-new 2\n",
-	}}
-	dest := &fakeRunner{output: map[string]string{
-		"get -H -o name,value -r receive_resume_token backup/data":                          "backup/data token\n",
-		"holds -H -r backup/data@mzb-test-old":                                              "backup/data@mzb-test-old mzb-test\n",
-		"list -H -p -t snapshot,bookmark -o name,guid,userrefs -s createtxg -r backup/data": "backup/data@mzb-test-old 1 1\nbackup/data/new@mzb-test-new 3 0\nbackup/data/destination-only@keep 5 0\n",
-		"list -H -o name -r backup/data":                                                    "backup/data\nbackup/data/new\nbackup/data/destination-only\n",
-		"get -H -p -o value guid backup/data/new@mzb-test-new":                              "3",
-	}}
-	var protection recoveryHolds
-	defer protection.release()
-	if err := resetRecursiveReceive(context.Background(), source, dest, cfg, &base, target, &protection, logger{io.Discard}); err != nil {
-		t.Fatal(err)
-	}
-	calls := strings.Join(dest.calls, "\n")
-	if !strings.Contains(calls, "receive -A backup/data") || !strings.Contains(calls, "destroy -r backup/data/new") || strings.Contains(calls, "destination-only") || strings.Contains(calls, "rollback -r") {
-		t.Fatalf("unexpected calls:\n%s", calls)
+	for _, tc := range []struct {
+		name, guid string
+		reject     bool
+	}{{"matching", "3", false}, {"mismatch", "99", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubZstream(t, "fromguid = 1\ntoguid = 2\ntoname = tank/data@mzb-test-new\n")
+			cfg := Config{Name: "test", Source: Source{Dataset: "tank/data"}, Dest: "backup/data", Recursive: true}
+			base := snapshot{Name: "mzb-test-old", GUID: 1, GUIDs: map[string]uint64{"": 1}}
+			target := snapshot{Name: "mzb-test-new", GUID: 2}
+			source := &fakeRunner{output: map[string]string{
+				"list -H -p -t snapshot -o name,guid -r tank/data":                               "tank/data@mzb-test-new 2\ntank/data/new@mzb-test-new 3\n",
+				"holds -H -r tank/data@mzb-test-old":                                             "tank/data@mzb-test-old mzb-test\n",
+				"list -H -p -t snapshot -o name,guid,userrefs -s createtxg -r tank/data":         "tank/data@mzb-test-old 1 1\ntank/data@mzb-test-new 2 0\ntank/data/new@mzb-test-new 3 0\n",
+				"get -H -p -o name,value guid tank/data/new@mzb-test-new tank/data@mzb-test-new": "tank/data/new@mzb-test-new 3\ntank/data@mzb-test-new 2\n",
+			}}
+			dest := &fakeRunner{output: map[string]string{
+				"get -H -o name,value -r receive_resume_token backup/data":                          "backup/data token\n",
+				"holds -H -r backup/data@mzb-test-old":                                              "backup/data@mzb-test-old mzb-test\n",
+				"list -H -p -t snapshot,bookmark -o name,guid,userrefs -s createtxg -r backup/data": "backup/data@mzb-test-old 1 1\nbackup/data/new@autosnap_2026-12-13_03:15:05_hourly 7 0\nbackup/data/new@mzb-test-new " + tc.guid + " 0\nbackup/data/new/local@keep 8 0\nbackup/data/destination-only@keep 5 0\n",
+				"list -H -o name -r backup/data":                                                    "backup/data\nbackup/data/new\nbackup/data/new/local\nbackup/data/destination-only\n",
+				"get -H -p -o value guid backup/data/new@mzb-test-new":                              tc.guid,
+			}}
+			var protection recoveryHolds
+			defer protection.release()
+			err := resetRecursiveReceive(context.Background(), source, dest, cfg, &base, target, &protection, logger{io.Discard})
+			if err == nil && !reflect.DeepEqual(protection.exclude, []string{"tank/data/new"}) {
+				t.Errorf("excluded subtrees %q", protection.exclude)
+			}
+			if (err != nil) != tc.reject {
+				t.Errorf("unexpected reset result: %v", err)
+			}
+			var changes []string
+			for _, call := range dest.calls {
+				switch strings.Fields(call)[0] {
+				case "receive", "destroy", "rollback":
+					changes = append(changes, call)
+				}
+			}
+			var want []string
+			if !tc.reject {
+				want = []string{"receive -A backup/data"}
+			}
+			if !reflect.DeepEqual(changes, want) {
+				t.Fatalf("mutations %q, want %q", changes, want)
+			}
+		})
 	}
 }
 

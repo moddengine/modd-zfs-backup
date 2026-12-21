@@ -7,6 +7,43 @@ import (
 	"testing"
 )
 
+func TestEarlierHourly(t *testing.T) {
+	const prefix = "modd/host/caddy@autosnap_2026-12-13_"
+	const early = prefix + "03:15:05_hourly"
+	const late = prefix + "04:00:05_hourly"
+	expired := &recursiveRestartError{targetName: late}
+	for _, tc := range []struct {
+		restart *recursiveRestartError
+		path    string
+		want    bool
+	}{
+		{expired, early, true},
+		{expired, "modd/host@autosnap_2026-12-13_03:15:05_hourly", false},
+		{expired, "modd/host/other@autosnap_2026-12-13_03:15:05_hourly", false},
+		{expired, late, false},
+		{expired, prefix + "05:00:05_hourly", false},
+		{expired, prefix + "02:65:05_hourly", false},
+		{expired, prefix + "01:00:05_daily", false},
+		{expired, early + "-keep", false},
+		{expired, "modd/host/caddy@manual", false},
+		{&recursiveRestartError{targetName: late, livePath: "/caddy@live"}, early, false},
+		{&recursiveRestartError{targetName: prefix + "04:00:05_daily"}, early, false},
+		{nil, early, false},
+	} {
+		if got := earlierHourly(tc.restart, tc.path); got != tc.want {
+			t.Errorf("earlierHourly(%v, %s) = %t, want %t", tc.restart, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestTokenFieldFormats(t *testing.T) {
+	for _, listing := range []string{"fromguid = 0x6\ntoname = tank/data@hourly\n", "  fromguid: 0x6\n  toname: 'tank/data@hourly'\n"} {
+		if tokenField([]byte(listing), "fromguid") != "0x6" || tokenField([]byte(listing), "toname") != "tank/data@hourly" {
+			t.Errorf("failed to read zstream fields from %q", listing)
+		}
+	}
+}
+
 func TestRecursiveRestartTokenPath(t *testing.T) {
 	cfg := Config{Name: "test", Source: Source{Dataset: "tank/data"}, Dest: "backup/data", Recursive: true}
 	snaps := []snapshot{{Name: "mzb-test-new", GUID: 4}}

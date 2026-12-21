@@ -14,6 +14,7 @@ func TestRollbackRecoverySnapshots(t *testing.T) {
 		list      = "list -H -p -t snapshot,bookmark -o name,guid,userrefs -s createtxg -r backup/data"
 		inventory = "backup/data@base 1 1\nbackup/data@between 2 0\n"
 		check     = "get -H -p -o value guid backup/data@between"
+		checkBase = "get -H -p -o value guid backup/data@base"
 		destroy   = "destroy backup/data@between"
 		rollback  = "rollback backup/data@base"
 	)
@@ -26,17 +27,17 @@ func TestRollbackRecoverySnapshots(t *testing.T) {
 		rollbackErr error
 		want        []string
 	}{
-		{"unchanged", inventory, "2", nil, []string{list, check, destroy, rollback}},
+		{"unchanged", inventory, "2", nil, []string{list, check, destroy, checkBase, rollback}},
 		{"new snapshot", inventory + "backup/data@keep 3 0\n", "2", nil, []string{list}},
 		{"new bookmark", inventory + "backup/data#keep 3 -\n", "2", nil, []string{list}},
 		{"new hold", strings.Replace(inventory, "2 0", "2 1", 1), "2", nil, []string{list}},
 		{"base replaced", strings.Replace(inventory, "1 1", "3 1", 1), "2", nil, []string{list}},
 		{"snapshot replaced after listing", inventory, "3", nil, []string{list, check}},
-		{"late snapshot blocks rollback", inventory, "2", errors.New("newer snapshots exist"), []string{list, check, destroy, rollback}},
+		{"late snapshot blocks rollback", inventory, "2", errors.New("newer snapshots exist"), []string{list, check, destroy, checkBase, rollback}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dest := &fakeRunner{
-				output: map[string]string{list: tc.listing, check: tc.guid},
+				output: map[string]string{list: tc.listing, check: tc.guid, checkBase: "1"},
 				errors: map[string]error{rollback: tc.rollbackErr},
 			}
 			err := rollbackRecoverySnapshots(context.Background(), dest, "backup/data", base, received, logger{io.Discard})

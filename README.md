@@ -229,24 +229,80 @@ snapshot. On the destination, configure Sanoid with
 `autosnap=no` and `autoprune=yes`: creating destination-only snapshots still
 causes non-recursive backups to stop and recursive receives may remove them.
 
-If a recursive backup stops partway through a child dataset or intermediate
-snapshot, the next run can restart the incremental transfer from the last common
-`mzb-<name>-…` snapshot. This also works when the source has pruned the snapshot
-named by the resume token. The pending backup snapshot must still exist, and
-the base snapshot must have matching GUIDs and the backup's hold on both sides.
+### Recursive recovery
 
-For a live token, the target must be part of the pending incremental stream.
+After an SSH disconnect or an interrupted run, the tool can restart a recursive
+incremental transfer from the last common `mzb-<name>-…` snapshot. The pending
+backup snapshot must still exist. Datasets that need rollback must have the
+same base snapshot GUID and the backup's hold on both sides.
+
+Recovery checks the entire plan before aborting a saved receive. The token
+must belong to the pending transfer. If its dataset already has the pending
+target, the tool stops and leaves the receive untouched, even if a different
+child still needs work. A live token must identify the expected stream on
+the correct dataset.
+
 If the parent or a sibling has already received the pending backup snapshot
 and all intermediates in the retry stream with matching GUIDs, recovery leaves
-that dataset intact. It can keep an hourly snapshot that has since expired
-on the source.
+that dataset intact, including its holds, bookmarks and hourlies that have
+since expired on the source. If the destination has pruned an intermediate
+that still exists on the source, recovery can roll back that dataset and
+resend the missing snapshot when all remaining snapshots are safe to remove.
+
+Completed children created since the base snapshot need special handling.
+The sender must support `zfs send -R -X` to exclude a completed new subtree
+from the retry. Recovery first checks that all required descendants have
+arrived and runs a dry run on the sender. If either check fails, recovery
+stops before aborting the receive. It never deletes the subtree to make
+room for another full stream.
+
+At startup, a pending incremental backup without a saved receive can be
+retried without rollback. If the sender cannot replay safely over the
+existing snapshots, operator intervention may be needed. Similarly, after
+an SSH disconnect during an initial full send, recovery can abort an
+unfinished first stream on an empty root, but leaves already received
+datasets intact. A partial full backup may need manual recovery.
 
 Before aborting the saved receive, the tool temporarily holds the source copies
-of the snapshots it needs to resend and checks their GUIDs. It rechecks the
-destination, removes matching unheld snapshots individually on incomplete
-datasets and uses plain `zfs rollback`. A newer bookmark or an unmatched
-snapshot on a dataset that needs rollback stops recovery.
+of the snapshots it needs to resend and checks their GUIDs. This includes
+intermediates missing from a child that stopped before its target. The tool
+rechecks the destination, removes matching unheld snapshots individually on
+incomplete datasets and uses plain `zfs rollback`.
+
+### Expired snapshots
+
+If the token's target has expired, recovery needs a record from the
+interrupted transfer before it can safely abort that receive, even when no
+hourlies would be deleted. After a recursive incremental receive fails on
+an intermediate, the tool checks the token against the source snapshot
+sequence. It allows up to five minutes to verify and save a `v2:` checksum
+in `com.modd:hourly-history` on the destination's held base snapshot.
+The checksum covers the job, source and destination, send mode, token,
+ordered snapshot history and the base and pending GUIDs for both the root
+and the affected dataset.
+
+**Older transfers can require manual recovery.** The record may be missing
+if the source was unreachable or the process was killed. A legacy checksum
+that omits the child target GUID cannot identify a replacement snapshot
+with the same name. If the required evidence is missing, outdated or
+inconsistent, recovery leaves the saved receive and its snapshots intact.
+
+**Expired hourly snapshots can be permanently removed during recovery.**
+If the resume token points to a missing `autosnap_YYYY-MM-DD_HH:MM:SS_hourly`,
+recovery can discard earlier unheld hourlies in the same transfer on that
+incomplete dataset. Each must have been created between the held base and the
+pending backup. An hourly that still matches the source is held for replay.
+If its GUID appears under another name in the retry stream, recovery stops.
+The backup host uses `zstream token` to verify the interrupted stream.
+Recovery logs each planned removal. The retry cannot restore these snapshots.
+
+The expired-hourly deletion rule never applies to live tokens or
+`--skip-intermediate` transfers. Missing token information, a newer bookmark,
+an unrelated snapshot or a GUID mismatch on a dataset that needs rollback
+stops recovery.
 Avoid changing the destination while a backup is running.
+
+### Holds and logging
 
 Temporary holds use a unique `mzb-recovery-` tag. The tool verifies the restored
 GUIDs before releasing the holds on success. It also attempts to release them

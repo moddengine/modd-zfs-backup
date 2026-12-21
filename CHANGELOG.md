@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.9] - 2026-12-21
+
+### Fixed
+
+- Recursive retries leave a saved receive untouched if its dataset already
+  has the pending target. An SSH retry preserves completed new children
+  and their descendants. Skipping a completed new subtree requires
+  `zfs send -R -X` support on the source.
+- After a full-send disconnect, recovery leaves received datasets intact.
+  A partial tree that cannot be retried safely may require manual recovery.
+- Recovery checks expired receive tokens against versioned history from the
+  interrupted transfer, including both root and child target GUIDs. Earlier
+  expired hourlies can be permanently removed only after verification.
+  Transfers missing the required history stop for manual recovery.
+- A destination that pruned an intermediate snapshot can recover it from
+  the source when the remaining snapshots are safe to roll back. Recovery
+  holds and verifies missing intermediates even on unfinished children.
+- Holds and bookmarks on completed parents and siblings no longer block
+  recovery of an interrupted child.
+
 ## [1.4.8] - 2026-12-21
 
 ### Fixed
@@ -206,7 +226,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added Nix development tooling and GitHub Actions builds for static Linux
   amd64 and arm64 binaries.
 
-[Unreleased]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.8...HEAD
+[Unreleased]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.9...HEAD
+[1.4.9]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.8...v1.4.9
 [1.4.8]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.7...v1.4.8
 [1.4.7]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.6...v1.4.7
 [1.4.6]: https://github.com/moddengine/modd-zfs-backup/compare/v1.4.5...v1.4.6
